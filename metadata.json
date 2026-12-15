@@ -1,0 +1,6 @@
+{
+  "name": "MedClarity",
+  "description": "Plain-language food and medicine interaction checker, pharmacy-provided daily schedule with in-app reminders, medication diary, and pharmacist follow-up workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

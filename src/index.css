@@ -1,0 +1,81 @@
+@import "tailwindcss";
+
+:root {
+  --background: #F8FAFC;
+  --surface: #FFFFFF;
+  --border: #E2E8F0;
+  --foreground: #0F172A;
+  --muted-foreground: #475569;
+  --primary: #0F766E;
+  --primary-hover: #0D5F59;
+  --severity-major: #DC2626;
+  --severity-major-bg: #FEF2F2;
+  --severity-moderate: #B45309;
+  --severity-moderate-bg: #FFFBEB;
+  --severity-monitor: #1D4ED8;
+  --severity-monitor-bg: #EFF6FF;
+  --severity-safe: #15803D;
+  --severity-safe-bg: #F0FDF4;
+  --severity-neutral: #475569;
+  --severity-neutral-bg: #F1F5F9;
+}
+
+@layer base {
+  html {
+    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--foreground);
+    background-color: var(--background);
+    font-size: 16px;
+    line-height: 1.6;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    text-wrap: balance;
+    letter-spacing: -0.015em;
+  }
+
+  .font-mono-tabular {
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .prose-measure {
+    max-width: 68ch;
+  }
+}
+
+button, a, input, select, textarea {
+  transition-property: color, background-color, border-color, opacity, transform;
+  transition-duration: 150ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+  }
+  .print-only-container {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+}

@@ -1,0 +1,1173 @@
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeftRight,
+  Camera,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  ExternalLink,
+  Grid,
+  HelpCircle,
+  Info,
+  Loader2,
+  Scale,
+  Search,
+  X,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  CheckRecord,
+  CheckerOutcome,
+  InteractionAnalysisResult,
+  InteractionFinding,
+  Medication,
+  PhotoExtractedItem,
+} from '../../shared/types.ts';
+import { api } from '../lib/api.ts';
+import { formatTime12h, getLocalTodayDate } from '../lib/dateTime.ts';
+import { PhotoReviewSheet } from './PhotoReviewSheet.tsx';
+
+interface CheckerViewProps {
+  profileId: string;
+  medications: Medication[];
+  checks: CheckRecord[];
+  queryText: string;
+  onQueryTextChange: (val: string) => void;
+  selectedItems: string[];
+  onSelectedItemsChange: (items: string[]) => void;
+  result: InteractionAnalysisResult | null;
+  onResultChange: (res: InteractionAnalysisResult | null) => void;
+  onCheckSaved: () => Promise<void>;
+  onAskPharmacist: (prefillSubject: string, prefillBody: string) => void;
+}
+
+const OUTCOME_PRIORITY: Record<CheckerOutcome, number> = {
+  avoid: 6,
+  space_apart: 5,
+  keep_steady: 4,
+  conflicting_sources: 3,
+  not_enough_evidence: 2,
+  no_known_conflict: 1,
+};
+
+const OUTCOME_STYLE: Record<
+  CheckerOutcome,
+  {
+    label: string;
+    cardBorderClass: string;
+    accentBorderClass: string;
+    headerTintClass: string;
+    textClass: string;
+    Icon: typeof AlertTriangle;
+  }
+> = {
+  avoid: {
+    label: 'Avoid together',
+    cardBorderClass: 'border-red-200',
+    accentBorderClass: 'border-l-[#DC2626]',
+    headerTintClass: 'bg-[#FEF2F2]/60',
+    textClass: 'text-[#DC2626]',
+    Icon: AlertTriangle,
+  },
+  space_apart: {
+    label: 'Space apart',
+    cardBorderClass: 'border-amber-200',
+    accentBorderClass: 'border-l-[#D97706]',
+    headerTintClass: 'bg-[#FFFBEB]/70',
+    textClass: 'text-[#B45309]',
+    Icon: Clock,
+  },
+  keep_steady: {
+    label: 'Keep steady',
+    cardBorderClass: 'border-blue-200',
+    accentBorderClass: 'border-l-[#2563EB]',
+    headerTintClass: 'bg-[#EFF6FF]/70',
+    textClass: 'text-[#1D4ED8]',
+    Icon: Scale,
+  },
+  conflicting_sources: {
+    label: 'Conflicting sources',
+    cardBorderClass: 'border-amber-200',
+    accentBorderClass: 'border-l-[#D97706]',
+    headerTintClass: 'bg-[#FFFBEB]/70',
+    textClass: 'text-[#B45309]',
+    Icon: AlertCircle,
+  },
+  no_known_conflict: {
+    label: 'No known conflict',
+    cardBorderClass: 'border-emerald-200',
+    accentBorderClass: 'border-l-[#16A34A]',
+    headerTintClass: 'bg-[#F0FDF4]/70',
+    textClass: 'text-[#15803D]',
+    Icon: CheckCircle2,
+  },
+  not_enough_evidence: {
+    label: 'Not enough evidence',
+    cardBorderClass: 'border-slate-300',
+    accentBorderClass: 'border-l-[#64748B]',
+    headerTintClass: 'bg-[#F1F5F9]/70',
+    textClass: 'text-[#475569]',
+    Icon: HelpCircle,
+  },
+};
+
+const QUICK_EXAMPLES = [
+  'Grapefruit juice',
+  'Ibuprofen (Advil)',
+  'Spinach salad',
+  'Morning coffee',
+  'Sea moss gel',
+];
+
+const BREAKFAST_DISH_RE =
+  /\b(omelette|omelet|eggs?|toast|pancakes?|waffles?|oatmeal|cereal|granola|bagel|muffin|breakfast|yogurt|smoothie|frittata)\b/i;
+
+const PORTION_PAREN_RE =
+  /\s*\([^)]*\b(portion|serving|cup|cups|bowl|plate|glass|oz|ml|g|mg|mcg|tbsp|tsp|slice|slices|piece|pieces|omelette|omelet|side|small|medium|large|approx|tablet|tablets|capsule|capsules|scoop|handful)\b[^)]*\)/gi;
+
+const LEAFY_SALAD_RE =
+  /^(arugula|spinach|kale|romaine|collard|swiss chard|chard|watercress|mustard greens|bok choy|broccoli|lettuce|mixed greens)\s+salad\b/i;
+
+function fixUnmatchedParens(str: string): string {
+  let out = str.trim();
+  const opens = (out.match(/\(/g) ?? []).length;
+  const closes = (out.match(/\)/g) ?? []).length;
+  if (closes > opens) {
+    let diff = closes - opens;
+    while (diff > 0 && out.endsWith(')')) {
+      out = out.slice(0, -1).trim();
+      diff -= 1;
+    }
+  }
+  return out;
+}
+
+const NUMBER_WORDS = [
+  'Zero',
+  'One',
+  'Two',
+  'Three',
+  'Four',
+  'Five',
+  'Six',
+  'Seven',
+  'Eight',
+  'Nine',
+  'Ten',
+  'Eleven',
+  'Twelve',
+  'Thirteen',
+  'Fourteen',
+  'Fifteen',
+  'Sixteen',
+  'Seventeen',
+  'Eighteen',
+  'Nineteen',
+  'Twenty',
+];
+
+function formatFindingCountTitle(count: number): string {
+  if (count === 0) return 'No Findings';
+  const word = NUMBER_WORDS[count] ?? String(count);
+  return `${word} ${count === 1 ? 'Finding' : 'Findings'}`;
+}
+
+function capitalizeFirst(str: string): string {
+  if (!str) return str;
+  return str.charAt(0).toUpperCase() + str.slice(1);
+}
+
+function stripDosage(name: string): string {
+  return fixUnmatchedParens(name)
+    .replace(/\s+\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|units?)\b.*$/i, '')
+    .trim();
+}
+
+function matchSavedMedication(raw: string, medications: Medication[]): Medication | null {
+  const low = raw.toLowerCase();
+  for (const med of medications) {
+    const nameLow = med.name.toLowerCase();
+    const genLow = (med.genericName || '').toLowerCase();
+    if (
+      low === nameLow ||
+      low.startsWith(`${nameLow} `) ||
+      low.includes(nameLow) ||
+      (genLow && (low === genLow || low.includes(genLow)))
+    ) {
+      return med;
+    }
+  }
+  return null;
+}
+
+function formatShortFoodOrItem(
+  raw: string,
+  pairedMedName: string,
+  finding: InteractionFinding
+): string {
+  let clean = fixUnmatchedParens(raw);
+  clean = clean.replace(PORTION_PAREN_RE, '').trim();
+
+  // Handle breakfast/meal timing with Levothyroxine concisely (e.g. "Breakfast ⇄ Levothyroxine")
+  const isLevothyroxine = /levothyroxine|synthroid|levoxyl/i.test(pairedMedName);
+  const mentionsBreakfastOrEating =
+    /\b(breakfast|before eating|empty stomach|meal)\b/i.test(
+      `${finding.headline} ${finding.action} ${finding.whenToTakeIt}`
+    );
+  const isSpecificDrinkOrCalcium =
+    /\b(coffee|espresso|latte|tea|calcium|oat\s*milk|milk|tums|supplement|iron|juice)\b/i.test(
+      clean
+    );
+
+  if (isLevothyroxine && mentionsBreakfastOrEating && !isSpecificDrinkOrCalcium) {
+    if (BREAKFAST_DISH_RE.test(clean)) {
+      return 'Breakfast';
+    }
+    if (clean.length > 26 && /\bwith\b/i.test(clean)) {
+      return 'Your meal';
+    }
+  }
+
+  // Strip verbose preparation clauses like "with oil dressing", "with cherry tomatoes and basil"
+  clean = clean
+    .replace(
+      /\s+(?:with|in|topped with|dressed with|served with|and\s+[^,]{6,})\s+.*$/i,
+      ''
+    )
+    .trim();
+
+  // Shorten leafy green salads cleanly (e.g. "Arugula salad" -> "Arugula")
+  const leafyMatch = clean.match(LEAFY_SALAD_RE);
+  if (leafyMatch) {
+    return capitalizeFirst(leafyMatch[1].toLowerCase());
+  }
+
+  // Strip any leftover trailing dosage for non-saved meds/supplements if very long
+  if (clean.length > 28) {
+    clean = stripDosage(clean);
+  }
+
+  // Keep concise length if still verbose
+  if (clean.length > 32) {
+    const firstSegment = clean.split(/[,;/]/)[0]?.trim() || clean;
+    if (firstSegment.length <= 32) {
+      clean = firstSegment;
+    } else {
+      const words = firstSegment.split(/\s+/);
+      let acc = '';
+      for (const w of words) {
+        if ((acc + ' ' + w).trim().length > 28) break;
+        acc = (acc + ' ' + w).trim();
+      }
+      clean = acc || firstSegment.slice(0, 28).trim();
+    }
+  }
+
+  return capitalizeFirst(fixUnmatchedParens(clean));
+}
+
+function extractCheckedItemFromCombined(
+  raw: string,
+  med: Medication,
+  checkedItems: string[]
+): string | null {
+  const low = raw.toLowerCase();
+  for (const checked of checkedItems) {
+    if (checked && low.includes(checked.toLowerCase())) {
+      return checked;
+    }
+  }
+  // Fallback: remove the medicine name & connecting "and"
+  const escapedMed = med.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const stripped = raw
+    .replace(new RegExp(`\\b${escapedMed}\\b(?:\\s+\\d+(?:\\.\\d+)?\\s*(?:mg|mcg|g|ml|iu))?`, 'gi'), '')
+    .replace(/^\s*(?:and|\+|with|&)\s+/i, '')
+    .replace(/\s+(?:and|\+|with|&)\s*$/i, '')
+    .trim();
+  return stripped || null;
+}
+
+function getConcisePairTitles(
+  finding: InteractionFinding,
+  medications: Medication[],
+  checkedItems: string[]
+): { left: string; right: string } {
+  const medA = matchSavedMedication(finding.itemA, medications);
+  const medB = matchSavedMedication(finding.itemB, medications);
+
+  // Guard against model returning e.g. itemA="Ibuprofen (Advil) and Warfarin 5 mg", itemB="Warfarin 5 mg"
+  if (medA && medB && medA.id === medB.id) {
+    const right = stripDosage(medA.name);
+    const extracted =
+      extractCheckedItemFromCombined(finding.itemA, medA, checkedItems) ||
+      extractCheckedItemFromCombined(finding.itemB, medB, checkedItems) ||
+      checkedItems[0] ||
+      finding.itemA;
+    const left = formatShortFoodOrItem(extracted, right, finding);
+    return { left, right };
+  }
+
+  if (medA && !medB) {
+    const right = stripDosage(medA.name);
+    const left = formatShortFoodOrItem(finding.itemB, right, finding);
+    return { left, right };
+  }
+  if (medB && !medA) {
+    const right = stripDosage(medB.name);
+    const left = formatShortFoodOrItem(finding.itemA, right, finding);
+    return { left, right };
+  }
+  if (medA && medB) {
+    return { left: stripDosage(medA.name), right: stripDosage(medB.name) };
+  }
+
+  return {
+    left: formatShortFoodOrItem(finding.itemA, finding.itemB, finding),
+    right: capitalizeFirst(stripDosage(finding.itemB)),
+  };
+}
+
+interface PreparedFinding {
+  finding: InteractionFinding;
+  leftTitle: string;
+  rightTitle: string;
+}
+
+function FindingCard({ item }: { item: PreparedFinding }) {
+  const { finding, leftTitle, rightTitle } = item;
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const style = OUTCOME_STYLE[finding.outcome] ?? OUTCOME_STYLE.not_enough_evidence;
+  const Icon = style.Icon;
+  const sources = Array.isArray(finding.sources) ? finding.sources : [];
+
+  const explanation = (finding.shortReason || finding.action || '').trim();
+
+  return (
+    <article
+      className={`overflow-hidden rounded-xl border border-l-4 bg-white ${style.cardBorderClass} ${style.accentBorderClass}`}
+    >
+      <div className="p-5 sm:p-6">
+        {/* Outcome status badge */}
+        <div className="flex items-center gap-1.5">
+          <span className={`inline-flex items-center gap-1.5 text-sm font-semibold ${style.textClass}`}>
+            <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{style.label}</span>
+          </span>
+        </div>
+
+        {/* Concise pair title with interaction arrow symbol (⇄) */}
+        <h3 className="mt-2 flex flex-wrap items-center gap-2 text-lg font-semibold text-slate-900">
+          <span>{leftTitle}</span>
+          <ArrowLeftRight
+            className="h-4 w-4 shrink-0 text-slate-500"
+            aria-hidden="true"
+          />
+          <span className="sr-only">and</span>
+          <span>{rightTitle}</span>
+        </h3>
+
+        {/* Interaction explanation directly underneath */}
+        {explanation && (
+          <p className="mt-2.5 text-sm text-slate-700 leading-relaxed prose-measure">
+            {explanation}
+          </p>
+        )}
+
+        {/* Conflicting sources side-by-side notes when applicable */}
+        {finding.outcome === 'conflicting_sources' && finding.conflictingExcerpts && (
+          <div className="mt-4 grid gap-3 border-t border-slate-200 pt-4 sm:grid-cols-2">
+            <div>
+              <p className="text-xs font-semibold text-slate-700">
+                {finding.conflictingExcerpts.sourceA}
+              </p>
+              <p className="mt-1 text-sm text-slate-600">
+                {finding.conflictingExcerpts.excerptA}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-slate-700">
+                {finding.conflictingExcerpts.sourceB}
+              </p>
+              <p className="mt-1 text-sm text-slate-600">
+                {finding.conflictingExcerpts.excerptB}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Dropdown Sources (hidden when there are 0 sources) */}
+        {sources.length > 0 && (
+          <div className="mt-4 border-t border-slate-100 pt-3">
+            <button
+              type="button"
+              onClick={() => setSourcesOpen((o) => !o)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 text-sm font-medium text-[#0F766E] hover:underline"
+              aria-expanded={sourcesOpen}
+            >
+              <span>Sources ({sources.length})</span>
+              {sourcesOpen ? (
+                <ChevronUp className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+
+            {sourcesOpen && (
+              <div className="mt-3 space-y-3 text-sm">
+                {finding.certaintyNote && (
+                  <p className="text-slate-600 prose-measure">{finding.certaintyNote}</p>
+                )}
+                <ul className="space-y-3">
+                  {sources.map((src, idx) => (
+                    <li
+                      key={`${src.url}_${idx}`}
+                      className="rounded-lg border border-slate-200 bg-slate-50 p-3.5"
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="font-medium text-slate-900">{src.title}</span>
+                        <span className="text-xs text-slate-500">
+                          {src.publisher}
+                          {src.section ? ` · ${src.section}` : ''}
+                        </span>
+                      </div>
+                      {src.excerpt && (
+                        <blockquote className="mt-2 text-xs text-slate-700 leading-relaxed">
+                          “{src.excerpt}”
+                        </blockquote>
+                      )}
+                      <a
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[#0F766E] hover:underline"
+                      >
+                        <span>Open official source</span>
+                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function mergeUniqueItems(existing: string[], incoming: string[]): string[] {
+  const result = [...existing];
+  const seen = new Set(existing.map((s) => s.trim().toLowerCase()));
+  for (const raw of incoming) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(trimmed);
+    }
+  }
+  return result;
+}
+
+function formatCheckHistoryTimestamp(checkDate: string, createdAt: string): string {
+  let datePart = checkDate;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(checkDate)) {
+    const [y, m, d] = checkDate.split('-').map(Number);
+    const dt = new Date(y, m - 1, d);
+    datePart = dt.toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  }
+  let timePart = '';
+  const parsed = new Date(createdAt);
+  if (!Number.isNaN(parsed.getTime())) {
+    const hh = String(parsed.getHours()).padStart(2, '0');
+    const mm = String(parsed.getMinutes()).padStart(2, '0');
+    timePart = formatTime12h(`${hh}:${mm}`);
+  }
+  return timePart ? `${datePart} · ${timePart}` : datePart;
+}
+
+export function CheckerView({
+  profileId,
+  medications,
+  checks,
+  queryText,
+  onQueryTextChange,
+  selectedItems,
+  onSelectedItemsChange,
+  result,
+  onResultChange,
+  onCheckSaved,
+  onAskPharmacist,
+}: CheckerViewProps) {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [showMatrix, setShowMatrix] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const infoWrapperRef = useRef<HTMLDivElement | null>(null);
+
+  // Check history side panel state
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
+
+  // Transient photo scan state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [scanningPhoto, setScanningPhoto] = useState(false);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
+  const [photoItems, setPhotoItems] = useState<PhotoExtractedItem[]>([]);
+  const [photoNote, setPhotoNote] = useState('');
+  const [photoSheetOpen, setPhotoSheetOpen] = useState(false);
+
+  // Close info popover on outside click or Escape
+  useEffect(() => {
+    if (!infoOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (infoWrapperRef.current && !infoWrapperRef.current.contains(e.target as Node)) {
+        setInfoOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInfoOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [infoOpen]);
+
+  // Close Check history side panel on Escape
+  useEffect(() => {
+    if (!historyOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHistoryOpen(false);
+    };
+    document.addEventListener('keydown', handleEsc);
+    return () => document.removeEventListener('keydown', handleEsc);
+  }, [historyOpen]);
+
+  const runAnalysis = async (itemsToRun: string[]) => {
+    const cleaned = itemsToRun.map((s) => s.trim()).filter(Boolean);
+    if (cleaned.length === 0) {
+      setError('Enter at least one food, drink, supplement, or medicine to check.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setShowMatrix(false);
+    try {
+      const resp = await api.analyzeInteractions({
+        profileId,
+        queryItems: cleaned,
+        checkDate: getLocalTodayDate(),
+      });
+      onResultChange(resp.result);
+      await onCheckSaved();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Could not complete check. Please try again.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const commitDraftToChips = (rawText: string): string[] => {
+    const parts = rawText
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return selectedItems;
+    const merged = mergeUniqueItems(selectedItems, parts);
+    onSelectedItemsChange(merged);
+    onQueryTextChange('');
+    return merged;
+  };
+
+  const handleInputChange = (val: string) => {
+    // Convert comma/semicolon-separated entries into removable chips right away
+    if (val.includes(',') || val.includes(';')) {
+      const segments = val.split(/[,;]/);
+      const completed = segments.slice(0, -1).map((s) => s.trim()).filter(Boolean);
+      const remainder = segments[segments.length - 1] ?? '';
+      if (completed.length > 0) {
+        onSelectedItemsChange(mergeUniqueItems(selectedItems, completed));
+      }
+      onQueryTextChange(remainder);
+      return;
+    }
+    onQueryTextChange(val);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const itemsToCheck = commitDraftToChips(queryText);
+    runAnalysis(itemsToCheck);
+  };
+
+  const handleExampleClick = (example: string) => {
+    setError(null);
+    const merged = mergeUniqueItems(selectedItems, [example]);
+    onSelectedItemsChange(merged);
+  };
+
+  const handleRemoveChip = (itemToRemove: string) => {
+    const next = selectedItems.filter(
+      (it) => it.toLowerCase() !== itemToRemove.toLowerCase()
+    );
+    onSelectedItemsChange(next);
+    if (next.length === 0) {
+      onResultChange(null);
+    }
+  };
+
+  const handleClearAll = () => {
+    onSelectedItemsChange([]);
+    onQueryTextChange('');
+    onResultChange(null);
+    setError(null);
+  };
+
+  const preparePhotoForUpload = async (
+    file: File
+  ): Promise<{ dataUrl: string; mimeType: string }> => {
+    const rawDataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error('Could not read the selected photo.'));
+      reader.readAsDataURL(file);
+    });
+
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode skipped'));
+        el.src = rawDataUrl;
+      });
+      const MAX_DIM = 1600;
+      const scale = Math.min(1, MAX_DIM / Math.max(img.width || 1, img.height || 1));
+      const targetW = Math.max(1, Math.round(img.width * scale));
+      const targetH = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const compressed = canvas.toDataURL('image/jpeg', 0.85);
+        if (compressed.startsWith('data:image/jpeg;base64,')) {
+          return { dataUrl: compressed, mimeType: 'image/jpeg' };
+        }
+      }
+    } catch {
+      // Fall back to original file data URL
+    }
+
+    return {
+      dataUrl: rawDataUrl,
+      mimeType: file.type || 'image/jpeg',
+    };
+  };
+
+  const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setError(null);
+    setScanningPhoto(true);
+    try {
+      const { dataUrl, mimeType } = await preparePhotoForUpload(file);
+      setPhotoPreviewUrl(dataUrl);
+      const extracted = await api.extractPhotoItems({
+        imageBase64: dataUrl,
+        mimeType,
+      });
+      const safeItems = Array.isArray(extracted?.items) ? extracted.items : [];
+      const safeNote = typeof extracted?.note === 'string' ? extracted.note : '';
+      setPhotoItems(safeItems);
+      setPhotoNote(safeNote);
+      setPhotoSheetOpen(true);
+    } catch (err: unknown) {
+      setPhotoPreviewUrl(null);
+      setError(err instanceof Error ? err.message : 'Could not read that photo.');
+    } finally {
+      setScanningPhoto(false);
+    }
+  };
+
+  const handleConfirmPhotoItems = (names: string[]) => {
+    setPhotoSheetOpen(false);
+    setPhotoPreviewUrl(null);
+    const merged = mergeUniqueItems(selectedItems, names);
+    onSelectedItemsChange(merged);
+    onQueryTextChange('');
+    runAnalysis(merged);
+  };
+
+  // Deduplicate and sort distinct findings by severity descending, formatting concise titles
+  const distinctFindings = useMemo<PreparedFinding[]>(() => {
+    if (!result) return [];
+    const rawFindings = Array.isArray(result.findings) ? result.findings : [];
+
+    // Gracefully display saved historical checks that only stored summary metadata
+    if (rawFindings.length === 0 && result.summaryHeadline) {
+      const fallbackFinding: InteractionFinding = {
+        id: 'saved_summary_finding',
+        itemA: result.checkedItems.join(', ') || 'Checked item',
+        itemB: 'Your medicines',
+        outcome: result.overallOutcome,
+        headline: result.summaryHeadline,
+        action: result.summaryAction,
+        whenToTakeIt: '',
+        shortReason: result.summaryAction || result.summaryHeadline,
+        certaintyNote: result.evidenceNotice || '',
+        sources: [],
+      };
+      return [
+        {
+          finding: fallbackFinding,
+          leftTitle: result.checkedItems.join(', ') || 'Checked item',
+          rightTitle: 'Your medicines',
+        },
+      ];
+    }
+
+    const sorted = [...rawFindings].sort(
+      (a, b) => (OUTCOME_PRIORITY[b.outcome] ?? 0) - (OUTCOME_PRIORITY[a.outcome] ?? 0)
+    );
+
+    const checkedItems = Array.isArray(result.checkedItems) ? result.checkedItems : [];
+    const seenKeys = new Map<string, PreparedFinding>();
+    for (const f of sorted) {
+      const { left, right } = getConcisePairTitles(f, medications, checkedItems);
+      const dedupeKey = `${left.toLowerCase()}::${right.toLowerCase()}::${f.outcome}`;
+      const existing = seenKeys.get(dedupeKey);
+      if (!existing) {
+        seenKeys.set(dedupeKey, { finding: f, leftTitle: left, rightTitle: right });
+      } else {
+        // Merge any unique verified sources without duplicating the finding card
+        const mergedSources = [...(existing.finding.sources ?? [])];
+        const urls = new Set(mergedSources.map((s) => `${s.url}|${s.excerpt}`));
+        for (const s of f.sources ?? []) {
+          const k = `${s.url}|${s.excerpt}`;
+          if (!urls.has(k)) {
+            urls.add(k);
+            mergedSources.push(s);
+          }
+        }
+        existing.finding = { ...existing.finding, sources: mergedSources };
+      }
+    }
+    return Array.from(seenKeys.values());
+  }, [result, medications]);
+
+  // Flat chronological list of past checks (most recent first, filtered by search input)
+  const filteredHistory = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    const sorted = [...checks].sort(
+      (a, b) => b.checkDate.localeCompare(a.checkDate) || b.createdAt.localeCompare(a.createdAt)
+    );
+    if (!q) return sorted;
+    return sorted.filter((chk) => {
+      const itemsStr = chk.queryItems.join(' ').toLowerCase();
+      const headlineStr = (chk.summaryHeadline || '').toLowerCase();
+      const dateStr = formatCheckHistoryTimestamp(chk.checkDate, chk.createdAt).toLowerCase();
+      return itemsStr.includes(q) || headlineStr.includes(q) || dateStr.includes(q);
+    });
+  }, [checks, historySearch]);
+
+  const handleViewSavedCheck = (chk: CheckRecord) => {
+    setError(null);
+    setShowMatrix(false);
+    onSelectedItemsChange(chk.queryItems);
+    onQueryTextChange('');
+    onResultChange(chk.resultJson);
+    setHistoryOpen(false);
+  };
+
+  const handleCheckAgain = (chk: CheckRecord) => {
+    setHistoryOpen(false);
+    onSelectedItemsChange(chk.queryItems);
+    onQueryTextChange('');
+    void runAnalysis(chk.queryItems);
+  };
+
+  const pairwiseMatrix = Array.isArray(result?.pairwiseMatrix) ? result.pairwiseMatrix : [];
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h1 className="text-2xl font-semibold text-slate-900 sm:text-3xl">Interaction Check</h1>
+
+        <button
+          type="button"
+          onClick={() => setHistoryOpen(true)}
+          className="inline-flex min-h-[42px] items-center gap-2 rounded-lg border border-[#0F766E]/45 bg-[#0F766E]/[0.06] px-4 py-2 text-sm font-medium text-[#0F766E] hover:bg-[#0F766E]/12 whitespace-nowrap"
+        >
+          <Clock className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>Check history</span>
+        </button>
+      </div>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-6">
+        <form onSubmit={handleSubmit}>
+          <div className="relative flex items-center gap-1.5" ref={infoWrapperRef}>
+            <label htmlFor="checker-input" className="text-sm font-medium text-slate-800">
+              Search for foods, drinks, supplements, and more
+            </label>
+            <button
+              type="button"
+              onClick={() => setInfoOpen((o) => !o)}
+              aria-label="Search tips"
+              aria-expanded={infoOpen}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0F766E]/40"
+            >
+              <Info className="h-4 w-4" aria-hidden="true" />
+            </button>
+
+            {infoOpen && (
+              <div
+                role="tooltip"
+                className="absolute left-0 top-full z-20 mt-1.5 max-w-xs rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700 shadow-md"
+              >
+                Separate multiple items with commas. Brand names and meals work too.
+              </div>
+            )}
+          </div>
+
+          <div className="mt-3 flex flex-col gap-3 sm:flex-row">
+            <div className="relative flex-1">
+              <Search
+                className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                aria-hidden="true"
+              />
+              <input
+                id="checker-input"
+                type="text"
+                value={queryText}
+                onChange={(e) => handleInputChange(e.target.value)}
+                placeholder="For example: grapefruit juice, Advil, Caesar salad"
+                className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white pl-10 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="hidden"
+                onChange={handlePhotoSelected}
+              />
+              <button
+                type="button"
+                disabled={scanningPhoto || loading}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+              >
+                {scanningPhoto ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Camera className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span>{scanningPhoto ? 'Reading…' : 'Scan photo'}</span>
+              </button>
+
+              <button
+                type="submit"
+                disabled={loading || scanningPhoto}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2 text-sm font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60 whitespace-nowrap"
+              >
+                {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                <span>{loading ? 'Checking…' : 'Check interactions'}</span>
+              </button>
+            </div>
+          </div>
+        </form>
+
+        {/* Selected items as removable wrapping chips */}
+        {selectedItems.length > 0 && (
+          <div className="mt-4 space-y-2">
+            <div className="flex flex-wrap items-center gap-2" aria-label="Selected items">
+              {selectedItems.map((item) => (
+                <span
+                  key={item}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#0F766E]/35 bg-[#0F766E]/8 py-1.5 pl-3.5 pr-2 text-sm font-medium text-[#0F766E]"
+                >
+                  <span>{item}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveChip(item)}
+                    aria-label={`Remove ${item}`}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[#0F766E] hover:bg-[#0F766E]/15"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div>
+              <button
+                type="button"
+                onClick={handleClearAll}
+                className="text-xs font-medium text-[#0F766E] hover:underline"
+              >
+                Clear all
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+          <span>Try:</span>
+          {QUICK_EXAMPLES.map((ex) => (
+            <button
+              key={ex}
+              type="button"
+              onClick={() => handleExampleClick(ex)}
+              className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200 hover:text-slate-900"
+            >
+              {ex}
+            </button>
+          ))}
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mt-4 rounded-lg border border-red-200 bg-[#FEF2F2] px-4 py-3 text-sm text-slate-900"
+          >
+            {error}
+          </div>
+        )}
+      </section>
+
+      {loading && (
+        <div className="space-y-4">
+          <div className="h-36 animate-pulse rounded-xl border border-slate-200 bg-white p-6" />
+          <div className="h-36 animate-pulse rounded-xl border border-slate-200 bg-white p-6" />
+        </div>
+      )}
+
+      {/* Unified single results section (no redundant summary banner) */}
+      {!loading && result && (
+        <section className="space-y-4" aria-live="polite">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-lg font-semibold text-slate-900">
+                {distinctFindings.length > 0 && (
+                  <AlertTriangle
+                    className={`h-5 w-5 shrink-0 ${
+                      (
+                        OUTCOME_STYLE[distinctFindings[0].finding.outcome] ??
+                        OUTCOME_STYLE.not_enough_evidence
+                      ).textClass
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{formatFindingCountTitle(distinctFindings.length)}</span>
+              </h2>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {pairwiseMatrix.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowMatrix((m) => !m)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  <Grid className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {showMatrix ? 'Hide summary of interactions' : 'Summary of interactions'}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  onAskPharmacist(
+                    `Question about ${result.checkedItems.join(', ')}`,
+                    `I checked ${result.checkedItems.join(', ')} against my medicines. Result: ${result.summaryHeadline}. Can you confirm what is safest for me?`
+                  )
+                }
+                className="inline-flex min-h-[38px] items-center rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+              >
+                Send a question to your pharmacist
+              </button>
+            </div>
+          </div>
+
+          {/* Secondary pairwise matrix (hidden by default) */}
+          {showMatrix && pairwiseMatrix.length > 0 && (
+            <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white p-5">
+              <h3 className="text-base font-semibold text-slate-900">Summary of interactions</h3>
+              <table className="mt-3 w-full border-collapse text-left text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-xs text-slate-500">
+                    <th className="py-2 pr-4 font-medium">Your medicine</th>
+                    <th className="py-2 pr-4 font-medium">Checked item</th>
+                    <th className="py-2 font-medium">Result</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {pairwiseMatrix.map((cell, idx) => {
+                    const cellStyle =
+                      OUTCOME_STYLE[cell.outcome] ?? OUTCOME_STYLE.not_enough_evidence;
+                    return (
+                      <tr key={`${cell.itemA}_${cell.itemB}_${idx}`}>
+                        <td className="py-2.5 pr-4 font-medium text-slate-900">{cell.itemA}</td>
+                        <td className="py-2.5 pr-4 text-slate-700">{cell.itemB}</td>
+                        <td className={`py-2.5 font-medium ${cellStyle.textClass}`}>
+                          {cell.shortLabel}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Distinct finding cards prioritized with serious warnings first */}
+          <div className="space-y-4">
+            {distinctFindings.map((item) => (
+              <FindingCard key={item.finding.id} item={item} />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {photoSheetOpen && (
+        <PhotoReviewSheet
+          open={photoSheetOpen}
+          imageUrl={photoPreviewUrl}
+          note={photoNote}
+          initialItems={photoItems}
+          onClose={() => {
+            setPhotoSheetOpen(false);
+            setPhotoPreviewUrl(null);
+          }}
+          onConfirmItems={handleConfirmPhotoItems}
+        />
+      )}
+
+      {/* Check history side panel */}
+      {historyOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-slate-900/35"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="check-history-title"
+          onClick={() => setHistoryOpen(false)}
+        >
+          <aside
+            className="flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-5">
+              <div>
+                <h2
+                  id="check-history-title"
+                  className="text-xl font-semibold text-slate-900"
+                >
+                  Check history
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">Your previous interaction checks</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(false)}
+                aria-label="Close check history"
+                className="-mr-1 -mt-1 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="border-b border-slate-200 px-6 py-3.5">
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder="Search history"
+                  aria-label="Search check history"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-6">
+              {filteredHistory.length === 0 ? (
+                <div className="py-12 text-center">
+                  <p className="text-sm font-medium text-slate-700">
+                    {checks.length === 0
+                      ? 'No interaction checks saved yet.'
+                      : 'No matching checks found.'}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {checks.length === 0
+                      ? 'Your past food, drink, and medicine checks will appear here.'
+                      : 'Try a different search term.'}
+                  </p>
+                </div>
+              ) : (
+                <ul className="divide-y divide-slate-200">
+                  {filteredHistory.map((chk) => (
+                      <li key={chk.id} className="py-5">
+                        <p className="text-base font-semibold text-slate-900">
+                          {chk.queryItems.join(', ')}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-500 font-mono-tabular">
+                          {formatCheckHistoryTimestamp(chk.checkDate, chk.createdAt)}
+                        </p>
+
+                        <div className="mt-3.5 flex items-center justify-between gap-3">
+                          <button
+                            type="button"
+                            onClick={() => handleViewSavedCheck(chk)}
+                            className="text-sm font-medium text-[#0F766E] underline underline-offset-4 hover:text-[#0D5F59]"
+                          >
+                            View saved results
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleCheckAgain(chk)}
+                            className="inline-flex min-h-[34px] items-center rounded-lg border border-[#0F766E]/60 bg-white px-3.5 py-1.5 text-xs font-medium text-[#0F766E] hover:bg-[#0F766E]/[0.06] whitespace-nowrap"
+                          >
+                            Check again
+                          </button>
+                        </div>
+                      </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="border-t border-slate-200 px-6 py-4">
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Saved results reflect your medicines at the time of the check.
+              </p>
+            </div>
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+}

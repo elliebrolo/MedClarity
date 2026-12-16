@@ -1,8 +1,13 @@
 import { Type } from '@google/genai';
+import {
+  INTERACTION_ICON_CATEGORIES,
+  resolveInteractionIconCategory,
+} from '../shared/interactionIcons.ts';
 import type {
   CheckerOutcome,
   InteractionAnalysisResult,
   InteractionFinding,
+  InteractionIconCategory,
   PairwiseMatrixCell,
   SourceCitation,
 } from '../shared/types.ts';
@@ -55,6 +60,7 @@ interface SafetyFloorRule {
   drugPattern: RegExp;
   itemPattern: RegExp;
   minimumOutcome: CheckerOutcome;
+  iconCategory: InteractionIconCategory;
   fdaKeywords: string[];
   fallbackHeadline: string;
   fallbackAction: string;
@@ -72,6 +78,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
     drugPattern: /atorvastatin|lipitor|simvastatin|zocor/i,
     itemPattern: /grapefruit|paloma/i,
     minimumOutcome: 'avoid',
+    iconCategory: 'avoid-grapefruit',
     fdaKeywords: ['grapefruit', 'cyp3a4', 'myopathy'],
     fallbackHeadline: 'Avoid grapefruit juice with your cholesterol pill',
     fallbackAction:
@@ -84,6 +91,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
     drugPattern: /warfarin|coumadin|jantoven/i,
     itemPattern: /ibuprofen|advil|motrin|naproxen|aleve|nsaid/i,
     minimumOutcome: 'avoid',
+    iconCategory: 'avoid-medicine',
     fdaKeywords: ['nsaid', 'nonsteroidal', 'ibuprofen', 'bleeding'],
     fallbackHeadline: 'Avoid ibuprofen with warfarin',
     fallbackAction:
@@ -96,6 +104,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
     drugPattern: /warfarin|coumadin|jantoven/i,
     itemPattern: /st\.?\s*john'?s?\s*wort/i,
     minimumOutcome: 'avoid',
+    iconCategory: 'avoid-herbal',
     fdaKeywords: ['st. john', 'hypericum', 'inr', 'botanical'],
     fallbackHeadline: 'Avoid St. John’s wort with warfarin',
     fallbackAction:
@@ -108,6 +117,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
     drugPattern: /levothyroxine|synthroid|levoxyl/i,
     itemPattern: /calcium|tums|citracal|oat\s*milk|fortified/i,
     minimumOutcome: 'space_apart',
+    iconCategory: 'space-dairy-calcium',
     fdaKeywords: ['calcium', '4 hours', 'absorption', 'carbonate'],
     fallbackHeadline: 'Take levothyroxine and calcium 4 hours apart',
     fallbackAction:
@@ -120,6 +130,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
     drugPattern: /levothyroxine|synthroid|levoxyl/i,
     itemPattern: /coffee|espresso|latte/i,
     minimumOutcome: 'space_apart',
+    iconCategory: 'space-caffeine',
     fdaKeywords: ['empty stomach', '30 to 60', 'food', 'absorption', 'coffee'],
     fallbackHeadline: 'Wait after levothyroxine before drinking coffee',
     fallbackAction:
@@ -132,6 +143,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
     drugPattern: /warfarin|coumadin|jantoven/i,
     itemPattern: /spinach|kale|caesar\s*salad|romaine|collard|vitamin\s*k/i,
     minimumOutcome: 'keep_steady',
+    iconCategory: 'consistent-vitamin-k',
     fdaKeywords: ['vitamin k', 'green', 'diet', 'consistent', 'inr'],
     fallbackHeadline: 'Keep vitamin K greens steady with warfarin',
     fallbackAction:
@@ -144,6 +156,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
     drugPattern: /lisinopril|prinivil|zestril|losartan|valsartan|enalapril/i,
     itemPattern: /salt\s*substitute|lite\s*salt|potassium\s*chloride|potassium\s*supplement/i,
     minimumOutcome: 'avoid',
+    iconCategory: 'avoid-potassium-salt',
     fdaKeywords: ['potassium', 'hyperkalemia', 'salt substitute'],
     fallbackHeadline: 'Avoid potassium salt substitutes with lisinopril',
     fallbackAction:
@@ -156,6 +169,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
     drugPattern: /metformin|glucophage/i,
     itemPattern: /heavy\s*alcohol|binge\s*drinking|liquor|vodka|whiskey|tequila|alcohol/i,
     minimumOutcome: 'avoid',
+    iconCategory: 'avoid-alcohol',
     fdaKeywords: ['alcohol', 'lactic acidosis'],
     fallbackHeadline: 'Avoid heavy alcohol with metformin',
     fallbackAction:
@@ -277,6 +291,7 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
     }
 
     let outcome: CheckerOutcome = f.outcome;
+    let iconCategory: InteractionIconCategory | undefined = f.iconCategory;
     let headline = f.headline;
     let action = f.action;
     let shortReason = f.shortReason;
@@ -288,6 +303,7 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
       UNSTANDARDIZED_SUPPLEMENT_PATTERNS.some((re) => re.test(f.itemA) || re.test(f.itemB));
     if (outcome === 'no_known_conflict' && (verifiedSources.length === 0 || isUnstandardized)) {
       outcome = 'not_enough_evidence';
+      iconCategory = 'neutral-unknown';
       headline = `Not enough evidence for ${f.itemA} and ${f.itemB}`;
       action =
         'There is not enough reliable clinical evidence to confirm this combination is safe. Ask your pharmacist before taking them together.';
@@ -315,6 +331,7 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
         OUTCOME_PRIORITY[outcome] < OUTCOME_PRIORITY[rule.minimumOutcome]
       ) {
         outcome = rule.minimumOutcome;
+        iconCategory = rule.iconCategory;
         headline = rule.fallbackHeadline;
         action = rule.fallbackAction;
         whenToTakeIt = rule.fallbackTiming;
@@ -332,13 +349,27 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
             });
           }
         }
+      } else if (outcome === rule.minimumOutcome && !iconCategory) {
+        iconCategory = rule.iconCategory;
       }
     }
+
+    const resolvedIconCategory = resolveInteractionIconCategory({
+      outcome,
+      iconCategory,
+      itemA: f.itemA,
+      itemB: f.itemB,
+      headline,
+      action,
+      whenToTakeIt,
+      shortReason,
+    });
 
     return {
       ...f,
       id: f.id || `finding_${idx + 1}`,
       outcome,
+      iconCategory: resolvedIconCategory,
       headline,
       action,
       whenToTakeIt,
@@ -394,6 +425,7 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
             itemA: med,
             itemB: q,
             outcome: rule.minimumOutcome,
+            iconCategory: rule.iconCategory,
             headline: rule.fallbackHeadline,
             action: rule.fallbackAction,
             whenToTakeIt: rule.fallbackTiming,
@@ -550,10 +582,17 @@ CRITICAL CLINICAL CLASSIFICATION RULES:
    - "conflicting_sources": Clinical studies and case reports disagree (e.g., warfarin + moderate cranberry juice or brewed green tea). Default to the safer practical action AND populate conflictingExcerpts with both differing views.
    - "no_known_conflict": ONLY when a retrieved FDA label covers the active medicine AND standard everyday foods/items (like plain white rice or plain banana) have no known interaction with that medicine.
    - "not_enough_evidence": ALWAYS use this for unstandardized herbal/mushroom/novel supplements (e.g., sea moss gel, lion's mane mushroom extract) or when no reliable FDA/clinical evidence exists. NEVER default missing evidence to "no_known_conflict".
-3. Citations & verbatim quotes:
+3. Choose "iconCategory" strictly matching the clinical "outcome" (NEVER assign an "avoid-*" prohibition icon to "space_apart", "keep_steady", "conflicting_sources", "not_enough_evidence", or "no_known_conflict"):
+   - For "avoid": "avoid-grapefruit", "avoid-alcohol", "avoid-dairy", "avoid-potassium-salt", "avoid-caffeine", "avoid-herbal", or "avoid-medicine".
+   - For "space_apart": "space-caffeine" (coffee/tea spacing), "space-dairy-calcium" (dairy/calcium/mineral spacing), "space-probiotics-2h" (yogurt/probiotic 2-hour spacing), "empty-stomach" (take with water before eating), "take-with-food" (take with meals), or "space-apart-general".
+   - For "keep_steady": "consistent-vitamin-k" (leafy greens / vitamin K) or "keep-steady-general".
+   - For "no_known_conflict": "neutral-no-conflict" (or "take-with-food" when specifically advising taking with meals).
+   - For "conflicting_sources": "neutral-conflicting".
+   - For "not_enough_evidence": "neutral-unknown".
+4. Citations & verbatim quotes:
    - ONLY cite URLs explicitly provided in the FDA LABEL or WEB GROUNDING sections below. Never invent URLs.
    - Copy "excerpt" verbatim from the provided FDA LABEL text below. Do not paraphrase inside quotes.
-4. Cover every checked query item against each relevant medicine in the patient's active list. If a query item has a conflict with 1 medicine and no issue with others, return the conflict finding(s) first; if a query item has no conflict with any medicine (supported negative) or missing evidence, return at least one clear finding per query item.`;
+5. Cover every checked query item against each relevant medicine in the patient's active list. If a query item has a conflict with 1 medicine and no issue with others, return the conflict finding(s) first; if a query item has no conflict with any medicine (supported negative) or missing evidence, return at least one clear finding per query item.`;
 
   const prompt = `PATIENT ACTIVE MEDICINES:
 ${params.activeMedications.map((m) => `- ${m.name} ${m.strength ?? ''}`.trim()).join('\n')}
@@ -607,6 +646,10 @@ ${groundingNotes ? `ADDITIONAL GROUNDING NOTES:\n${groundingNotes}\nGROUNDING UR
                       'not_enough_evidence',
                     ],
                   },
+                  iconCategory: {
+                    type: Type.STRING,
+                    enum: [...INTERACTION_ICON_CATEGORIES],
+                  },
                   headline: { type: Type.STRING },
                   action: { type: Type.STRING },
                   whenToTakeIt: { type: Type.STRING },
@@ -641,6 +684,7 @@ ${groundingNotes ? `ADDITIONAL GROUNDING NOTES:\n${groundingNotes}\nGROUNDING UR
                   'itemA',
                   'itemB',
                   'outcome',
+                  'iconCategory',
                   'headline',
                   'action',
                   'whenToTakeIt',

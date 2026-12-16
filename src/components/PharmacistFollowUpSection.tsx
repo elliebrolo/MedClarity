@@ -19,6 +19,7 @@ import type {
 } from '../../shared/types.ts';
 import { api } from '../lib/api.ts';
 import { formatTime12h, getLocalTodayDate } from '../lib/dateTime.ts';
+import { HorizontalTabs } from './HorizontalTabs.tsx';
 
 interface PharmacistFollowUpSectionProps {
   profile: PatientProfile;
@@ -31,6 +32,9 @@ interface PharmacistFollowUpSectionProps {
   } | null;
   onClearPrefill: () => void;
   onBundleUpdated: (bundle: ProfileBundle) => void;
+  embedded?: boolean;
+  controlledPanel?: 'message' | 'call' | 'book';
+  onControlledPanelChange?: (panel: 'message' | 'call' | 'book') => void;
 }
 
 const PHARMACY_MAP_SRC = '/src/assets/images/pharmacy_map_clean_1796963602968.jpg';
@@ -42,8 +46,18 @@ export function PharmacistFollowUpSection({
   prefillQuestion,
   onClearPrefill,
   onBundleUpdated,
+  embedded = false,
+  controlledPanel,
+  onControlledPanelChange,
 }: PharmacistFollowUpSectionProps) {
-  const [actionPanel, setActionPanel] = useState<'message' | 'call' | 'book'>('message');
+  const [internalActionPanel, setInternalActionPanel] = useState<'message' | 'call' | 'book'>(
+    'message'
+  );
+  const actionPanel = controlledPanel ?? internalActionPanel;
+  const setActionPanel = (next: 'message' | 'call' | 'book') => {
+    setInternalActionPanel(next);
+    onControlledPanelChange?.(next);
+  };
   const [mapLoadFailed, setMapLoadFailed] = useState(false);
 
   // Asynchronous simulated message composer (zero LLM chatbot)
@@ -107,7 +121,8 @@ export function PharmacistFollowUpSection({
 
   useEffect(() => {
     if (prefillQuestion) {
-      setActionPanel('message');
+      setInternalActionPanel('message');
+      onControlledPanelChange?.('message');
       setSubject(prefillQuestion.subject || '');
       setBody(prefillQuestion.body || '');
       if (prefillQuestion.attachedSummary) {
@@ -120,7 +135,7 @@ export function PharmacistFollowUpSection({
       setSentConfirmation(null);
       onClearPrefill();
     }
-  }, [prefillQuestion, onClearPrefill]);
+  }, [prefillQuestion, onClearPrefill, onControlledPanelChange]);
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -190,9 +205,11 @@ export function PharmacistFollowUpSection({
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold text-slate-900 sm:text-3xl">Contact Pharmacy</h1>
-      </div>
+      {!embedded && (
+        <div>
+          <h1 className="text-2xl font-semibold text-slate-900 sm:text-3xl">Contact Pharmacy</h1>
+        </div>
+      )}
 
       {error && (
         <div
@@ -203,49 +220,27 @@ export function PharmacistFollowUpSection({
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setActionPanel('message')}
-          className={`inline-flex min-h-[42px] items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium whitespace-nowrap ${
-            actionPanel === 'message'
-              ? 'border-[#0F766E] bg-[#0F766E] text-white'
-              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <MessageSquare className="h-4 w-4" aria-hidden="true" />
-          <span>Send a question to your pharmacist</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActionPanel('call')}
-          className={`inline-flex min-h-[42px] items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium whitespace-nowrap ${
-            actionPanel === 'call'
-              ? 'border-[#0F766E] bg-[#0F766E] text-white'
-              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <Phone className="h-4 w-4" aria-hidden="true" />
-          <span>Call your pharmacy</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActionPanel('book')}
-          className={`inline-flex min-h-[42px] items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium whitespace-nowrap ${
-            actionPanel === 'book'
-              ? 'border-[#0F766E] bg-[#0F766E] text-white'
-              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <Calendar className="h-4 w-4" aria-hidden="true" />
-          <span>Book an appointment</span>
-        </button>
-      </div>
+      {!embedded && (
+        <HorizontalTabs<'message' | 'call' | 'book'>
+          idPrefix="pharmacy-contact"
+          ariaLabel="Contact pharmacy options"
+          activeId={actionPanel}
+          items={[
+            { id: 'message', label: 'Send a question to your pharmacist', icon: MessageSquare },
+            { id: 'call', label: 'Call your pharmacy', icon: Phone },
+            { id: 'book', label: 'Book an appointment', icon: Calendar },
+          ]}
+          onChange={setActionPanel}
+        />
+      )}
 
       {actionPanel === 'message' && (
-        <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+        <section
+          id={embedded ? undefined : 'pharmacy-contact-panel-message'}
+          role={embedded ? undefined : 'tabpanel'}
+          aria-labelledby={embedded ? undefined : 'pharmacy-contact-tab-message'}
+          className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+        >
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
               Send a question to your pharmacist
@@ -386,7 +381,12 @@ export function PharmacistFollowUpSection({
       )}
 
       {actionPanel === 'call' && (
-        <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+        <section
+          id={embedded ? undefined : 'pharmacy-contact-panel-call'}
+          role={embedded ? undefined : 'tabpanel'}
+          aria-labelledby={embedded ? undefined : 'pharmacy-contact-tab-call'}
+          className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+        >
           <h2 className="text-lg font-semibold text-slate-900">Call your pharmacy</h2>
 
           <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-50 sm:flex sm:items-stretch">
@@ -433,7 +433,12 @@ export function PharmacistFollowUpSection({
       )}
 
       {actionPanel === 'book' && (
-        <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+        <section
+          id={embedded ? undefined : 'pharmacy-contact-panel-book'}
+          role={embedded ? undefined : 'tabpanel'}
+          aria-labelledby={embedded ? undefined : 'pharmacy-contact-tab-book'}
+          className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+        >
           <h2 className="text-lg font-semibold text-slate-900">Book an appointment</h2>
 
           {bookingConfirmation && (

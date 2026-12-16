@@ -1,12 +1,10 @@
 import {
   AlertTriangle,
+  Building2,
   CalendarDays,
+  HeartPulse,
   Home,
-  Mail,
   Menu,
-  MessageSquare,
-  NotebookText,
-  Pill,
   Search,
   ShieldCheck,
   Users,
@@ -21,13 +19,11 @@ import type {
 } from '../shared/types.ts';
 import { CheckerView } from './components/CheckerView.tsx';
 import { DailyScheduleView } from './components/DailyScheduleView.tsx';
-import { DashboardView } from './components/DashboardView.tsx';
-import { MedicationDiaryView } from './components/MedicationDiaryView.tsx';
-import { MyMedicinesView } from './components/MyMedicinesView.tsx';
+import { DashboardView, type DashboardTargetTab } from './components/DashboardView.tsx';
+import { MyHealthView, type HealthSubTab } from './components/MyHealthView.tsx';
+import { MyPharmacyView, type PharmacySubTab } from './components/MyPharmacyView.tsx';
 import { OnboardingFlow } from './components/OnboardingFlow.tsx';
-import { PharmacistFollowUpSection } from './components/PharmacistFollowUpSection.tsx';
 import { ProfileSelectionView } from './components/ProfileSelectionView.tsx';
-import { RecordsVisitsView } from './components/RecordsVisitsView.tsx';
 import { ReminderToast, type ActiveReminderPopup } from './components/ReminderToast.tsx';
 import { UrgentHelpModal } from './components/UrgentHelpModal.tsx';
 import { api } from './lib/api.ts';
@@ -38,23 +34,14 @@ import {
 } from './lib/dateTime.ts';
 import { playReminderChimeOnce } from './lib/sound.ts';
 
-type WorkspaceTab =
-  | 'dashboard'
-  | 'checker'
-  | 'medicines'
-  | 'schedule'
-  | 'diary'
-  | 'records'
-  | 'contact';
+type WorkspaceTab = 'home' | 'checker' | 'health' | 'schedule' | 'pharmacy';
 
 const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; Icon: typeof Search }> = [
-  { id: 'dashboard', label: 'Dashboard', Icon: Home },
+  { id: 'home', label: 'Home', Icon: Home },
   { id: 'checker', label: 'Interaction Check', Icon: Search },
-  { id: 'medicines', label: 'My Medicines', Icon: Pill },
+  { id: 'health', label: 'My Health', Icon: HeartPulse },
   { id: 'schedule', label: 'Daily Schedule', Icon: CalendarDays },
-  { id: 'diary', label: 'Health Diary', Icon: NotebookText },
-  { id: 'records', label: 'Pharmacist Notes', Icon: MessageSquare },
-  { id: 'contact', label: 'Contact Pharmacy', Icon: Mail },
+  { id: 'pharmacy', label: 'My Pharmacy', Icon: Building2 },
 ];
 
 export default function App() {
@@ -65,7 +52,9 @@ export default function App() {
 
   // Active patient workspace state
   const [bundle, setBundle] = useState<ProfileBundle | null>(null);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('home');
+  const [healthTab, setHealthTab] = useState<HealthSubTab>('medicines');
+  const [pharmacyTab, setPharmacyTab] = useState<PharmacySubTab>('notes');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [urgentHelpOpen, setUrgentHelpOpen] = useState(false);
   const [switchingError, setSwitchingError] = useState<string | null>(null);
@@ -120,7 +109,9 @@ export default function App() {
       setActiveReminder(null);
       firedSlotsRef.current.clear();
       snoozedSlotsRef.current.clear();
-      setActiveTab('dashboard');
+      setActiveTab('home');
+      setHealthTab('medicines');
+      setPharmacyTab('notes');
       setMode('workspace');
     } catch (err: unknown) {
       setProfilesError(
@@ -321,7 +312,34 @@ export default function App() {
     attachedSummary: string | null = null
   ) => {
     setPharmacistPrefill({ subject, body, attachedSummary });
-    setActiveTab('contact');
+    setPharmacyTab('questions');
+    setActiveTab('pharmacy');
+  };
+
+  const handleDashboardNavigate = (target: DashboardTargetTab) => {
+    if (target === 'checker') {
+      setActiveTab('checker');
+    } else if (target === 'schedule') {
+      setActiveTab('schedule');
+    } else if (target === 'health:medicines') {
+      setHealthTab('medicines');
+      setActiveTab('health');
+    } else if (target === 'health:conditions') {
+      setHealthTab('conditions');
+      setActiveTab('health');
+    } else if (target === 'health:routine') {
+      setHealthTab('routine');
+      setActiveTab('health');
+    } else if (target === 'health:diary') {
+      setHealthTab('diary');
+      setActiveTab('health');
+    } else if (target === 'pharmacy:notes') {
+      setPharmacyTab('notes');
+      setActiveTab('pharmacy');
+    } else if (target === 'pharmacy:questions') {
+      setPharmacyTab('questions');
+      setActiveTab('pharmacy');
+    }
   };
 
   if (mode === 'select') {
@@ -348,7 +366,9 @@ export default function App() {
           setCheckerQuery('');
           setCheckerItems([]);
           setCheckerResult(null);
-          setActiveTab('dashboard');
+          setActiveTab('home');
+          setHealthTab('medicines');
+          setPharmacyTab('notes');
           setMode('workspace');
           loadProfiles();
         }}
@@ -378,6 +398,7 @@ export default function App() {
                   key={id}
                   type="button"
                   onClick={() => setActiveTab(id)}
+                  aria-current={active ? 'page' : undefined}
                   className={`flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2.5 text-sm font-medium whitespace-nowrap ${
                     active
                       ? 'bg-[#0F766E]/10 text-[#0F766E]'
@@ -474,6 +495,7 @@ export default function App() {
                       setActiveTab(id);
                       setMobileMenuOpen(false);
                     }}
+                    aria-current={active ? 'page' : undefined}
                     className={`flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3.5 py-2 text-sm font-medium ${
                       active
                         ? 'bg-[#0F766E]/10 text-[#0F766E]'
@@ -501,11 +523,8 @@ export default function App() {
         )}
 
         <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-8 sm:px-8">
-          {activeTab === 'dashboard' && (
-            <DashboardView
-              bundle={bundle}
-              onNavigate={(tab) => setActiveTab(tab)}
-            />
+          {activeTab === 'home' && (
+            <DashboardView bundle={bundle} onNavigate={handleDashboardNavigate} />
           )}
 
           {activeTab === 'checker' && (
@@ -524,11 +543,19 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'medicines' && (
-            <MyMedicinesView
-              profileId={bundle.profile.id}
-              medications={bundle.medications}
+          {activeTab === 'health' && (
+            <MyHealthView
+              bundle={bundle}
+              activeTab={healthTab}
+              onTabChange={setHealthTab}
               onBundleUpdated={setBundle}
+              onSendSummaryToPharmacist={(summaryText, periodLabel) =>
+                openPharmacistQuestion(
+                  `Health diary follow-up (${periodLabel})`,
+                  'I attached my health diary summary for your review. Could we go over any timing or dose questions?',
+                  summaryText
+                )
+              }
             />
           )}
 
@@ -544,34 +571,14 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'diary' && (
-            <MedicationDiaryView
-              profile={bundle.profile}
-              symptoms={bundle.symptoms}
-              diaryNotes={bundle.diaryNotes}
-              onBundleUpdated={setBundle}
-              onSendSummaryToPharmacist={(summaryText, periodLabel) =>
-                openPharmacistQuestion(
-                  `Health diary follow-up (${periodLabel})`,
-                  'I attached my health diary summary for your review. Could we go over any timing or dose questions?',
-                  summaryText
-                )
-              }
-            />
-          )}
-
-          {activeTab === 'records' && (
-            <RecordsVisitsView
+          {activeTab === 'pharmacy' && (
+            <MyPharmacyView
               profile={bundle.profile}
               notes={bundle.notes}
-            />
-          )}
-
-          {activeTab === 'contact' && (
-            <PharmacistFollowUpSection
-              profile={bundle.profile}
               messages={bundle.messages}
               appointments={bundle.appointments}
+              activeTab={pharmacyTab}
+              onTabChange={setPharmacyTab}
               prefillQuestion={pharmacistPrefill}
               onClearPrefill={() => setPharmacistPrefill(null)}
               onBundleUpdated={setBundle}

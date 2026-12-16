@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Salt shaker body -->
+  <path d="M49 55 H79 L84 96 H44 Z" fill="#F1F5F9" stroke="#334155" stroke-width="6.5" stroke-linejoin="round" />
+  <!-- Shaker cap -->
+  <rect x="52" y="39" width="24" height="17" fill="#94A3B8" stroke="#1E293B" stroke-width="5.5" stroke-linejoin="round" />
+  <circle cx="59" cy="48.5" r="2.4" fill="#FFFFFF" />
+  <circle cx="64" cy="44.5" r="2.4" fill="#FFFFFF" />
+  <circle cx="69" cy="48.5" r="2.4" fill="#FFFFFF" />
+  <!-- K+ label -->
+  <rect x="51" y="67" width="26" height="18" rx="4" fill="#FEE2E2" />
+  <text x="64" y="81" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="800" fill="#B91C1C">K+</text>
+  <!-- Prohibition ring and slash -->
+  <circle cx="64" cy="64" r="54" stroke="#DC2626" stroke-width="10" />
+  <line x1="25.8" y1="25.8" x2="102.2" y2="102.2" stroke="#DC2626" stroke-width="10" />
+</svg>

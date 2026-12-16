@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Leafy green (vitamin K) -->
+  <path d="M66 32 C47 39 42 58 49 74 C55 87 68 94 82 94 C83 78 79 61 72 47 C69.5 41.5 67.5 36.5 66 32 Z" fill="#BBF7D0" stroke="#15803D" stroke-width="6.5" stroke-linejoin="round" />
+  <path d="M64 60 C64 72 68 83 74 92" stroke="#15803D" stroke-width="5.5" stroke-linecap="round" />
+  <path d="M57 71 C61.5 68.5 67 67.5 72 68" stroke="#15803D" stroke-width="4.5" stroke-linecap="round" />
+  <!-- Amber steady-intake ring (no prohibition slash) -->
+  <circle cx="64" cy="64" r="54" stroke="#D97706" stroke-width="10" />
+</svg>

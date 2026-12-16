@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Milk carton -->
+  <path d="M56 35 H72 L82 49 V91 C82 95.4 78.4 99 74 99 H54 C49.6 99 46 95.4 46 91 V49 L56 35 Z" fill="#E0F2FE" stroke="#0284C7" stroke-width="6.5" stroke-linejoin="round" />
+  <line x1="46" y1="50" x2="82" y2="50" stroke="#0284C7" stroke-width="6" />
+  <rect x="57" y="38" width="14" height="11" fill="#E0F2FE" stroke="#0284C7" stroke-width="5" />
+  <!-- Cheese wedge -->
+  <path d="M64 70 L90 82 V95 H64 Z" fill="#FEF08A" stroke="#CA8A04" stroke-width="5.5" stroke-linejoin="round" />
+  <!-- Prohibition ring and slash -->
+  <circle cx="64" cy="64" r="54" stroke="#DC2626" stroke-width="10" />
+  <line x1="25.8" y1="25.8" x2="102.2" y2="102.2" stroke="#DC2626" stroke-width="10" />
+</svg>

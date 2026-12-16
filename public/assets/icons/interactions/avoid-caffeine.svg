@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Steam lines -->
+  <line x1="51" y1="33" x2="51" y2="43" stroke="#EA580C" stroke-width="5.5" stroke-linecap="round" />
+  <line x1="64" y1="33" x2="64" y2="43" stroke="#EA580C" stroke-width="5.5" stroke-linecap="round" />
+  <!-- Coffee mug handle -->
+  <path d="M78 57 H85 C90.5 57 94 61 94 66.5 C94 72 90.5 76 85 76 H78" stroke="#C2410C" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Coffee mug body -->
+  <path d="M38 51 H78 V73 C78 82.9 70.5 90 61 90 H55 C45.5 90 38 82.9 38 73 V51 Z" fill="#FEF3C7" stroke="#C2410C" stroke-width="6.5" stroke-linejoin="round" />
+  <!-- Prohibition ring and slash -->
+  <circle cx="64" cy="64" r="54" stroke="#DC2626" stroke-width="10" />
+  <line x1="25.8" y1="25.8" x2="102.2" y2="102.2" stroke="#DC2626" stroke-width="10" />
+</svg>

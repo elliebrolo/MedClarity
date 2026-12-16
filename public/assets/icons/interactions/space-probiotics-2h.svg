@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Yogurt / probiotic cup -->
+  <path d="M43 49 H85 L81 90 C80.5 94 77.2 97 73.2 97 H54.8 C50.8 97 47.5 94 47 90 L43 49 Z" fill="#FEF9C3" stroke="#D97706" stroke-width="6" stroke-linejoin="round" />
+  <!-- Cup lid -->
+  <path d="M37 44 C37 40.7 39.7 38 43 38 H85 C88.3 38 91 40.7 91 44 V49 H37 V44 Z" fill="#FEF08A" stroke="#D97706" stroke-width="6" stroke-linejoin="round" />
+  <!-- Centered 2 hrs label -->
+  <rect x="46" y="61" width="36" height="22" rx="6" fill="#FFFFFF" stroke="#B45309" stroke-width="4" />
+  <text x="64" y="76.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#B45309">2 hrs</text>
+  <!-- Amber spacing ring (no prohibition slash) -->
+  <circle cx="64" cy="64" r="54" stroke="#D97706" stroke-width="10" />
+</svg>

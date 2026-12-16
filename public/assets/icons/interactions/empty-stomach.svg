@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Tapered water glass -->
+  <path d="M43 33 H85 L79 88 C78.5 92.5 74.8 96 70.2 96 H57.8 C53.2 96 49.5 92.5 49 88 L43 33 Z" fill="#DBEAFE" stroke="#1D4ED8" stroke-width="6.5" stroke-linejoin="round" />
+  <line x1="47" y1="54" x2="81" y2="54" stroke="#60A5FA" stroke-width="6" />
+  <!-- Clock badge -->
+  <circle cx="78" cy="78" r="16" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="5.5" />
+  <path d="M78 70 V78 L84 82" stroke="#1D4ED8" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Blue instruction ring -->
+  <circle cx="64" cy="64" r="54" stroke="#2563EB" stroke-width="10" />
+</svg>

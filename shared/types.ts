@@ -8,6 +8,26 @@ export type CheckerOutcome =
   | 'no_known_conflict'
   | 'not_enough_evidence';
 
+export type InteractionIconCategory =
+  | 'avoid-grapefruit'
+  | 'avoid-alcohol'
+  | 'avoid-dairy'
+  | 'avoid-potassium-salt'
+  | 'avoid-caffeine'
+  | 'avoid-medicine'
+  | 'avoid-herbal'
+  | 'space-caffeine'
+  | 'space-dairy-calcium'
+  | 'space-probiotics-2h'
+  | 'space-apart-general'
+  | 'empty-stomach'
+  | 'take-with-food'
+  | 'consistent-vitamin-k'
+  | 'keep-steady-general'
+  | 'neutral-no-conflict'
+  | 'neutral-conflicting'
+  | 'neutral-unknown';
+
 export type DoseStatus = 'not_recorded' | 'taken' | 'missed' | 'taken_late';
 export type DoseLogSource = 'reminder' | 'manual';
 export type ReminderEventType = 'snoozed' | 'dismissed' | 'marked_taken';
@@ -133,6 +153,7 @@ export interface InteractionFinding {
   itemA: string;
   itemB: string;
   outcome: CheckerOutcome;
+  iconCategory?: InteractionIconCategory;
   headline: string;
   action: string;
   whenToTakeIt: string;

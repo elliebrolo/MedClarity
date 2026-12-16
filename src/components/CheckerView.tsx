@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   Camera,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -12,11 +13,14 @@ import {
   HelpCircle,
   Info,
   Loader2,
+  Plus,
   Scale,
   Search,
+  Upload,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getInteractionIconMeta } from '../../shared/interactionIcons.ts';
 import type {
   CheckRecord,
   CheckerOutcome,
@@ -27,7 +31,7 @@ import type {
 } from '../../shared/types.ts';
 import { api } from '../lib/api.ts';
 import { formatTime12h, getLocalTodayDate } from '../lib/dateTime.ts';
-import { PhotoReviewSheet } from './PhotoReviewSheet.tsx';
+import { HorizontalTabs } from './HorizontalTabs.tsx';
 
 interface CheckerViewProps {
   profileId: string;
@@ -340,39 +344,68 @@ function FindingCard({ item }: { item: PreparedFinding }) {
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const style = OUTCOME_STYLE[finding.outcome] ?? OUTCOME_STYLE.not_enough_evidence;
   const Icon = style.Icon;
+  const iconMeta = getInteractionIconMeta(finding);
   const sources = Array.isArray(finding.sources) ? finding.sources : [];
 
-  const explanation = (finding.shortReason || finding.action || '').trim();
+  const actionText = (finding.action || '').trim();
+  const reasonText = (finding.shortReason || '').trim();
+  const showSeparateReason =
+    Boolean(reasonText) &&
+    reasonText.toLowerCase() !== actionText.toLowerCase();
 
   return (
     <article
       className={`overflow-hidden rounded-xl border border-l-4 bg-white ${style.cardBorderClass} ${style.accentBorderClass}`}
     >
       <div className="p-5 sm:p-6">
-        {/* Outcome status badge */}
-        <div className="flex items-center gap-1.5">
-          <span className={`inline-flex items-center gap-1.5 text-sm font-semibold ${style.textClass}`}>
-            <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{style.label}</span>
-          </span>
+        {/* Pictorial SVG icon aligned vertically to the left of outcome + pair heading */}
+        <div className="flex items-center gap-4">
+          <img
+            src={iconMeta.src}
+            alt={iconMeta.alt}
+            width={44}
+            height={44}
+            className="h-11 w-11 shrink-0 select-none"
+          />
+
+          <div className="min-w-0 flex-1">
+            {/* Outcome status label */}
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`inline-flex items-center gap-1.5 text-sm font-semibold ${style.textClass}`}
+              >
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{style.label}</span>
+              </span>
+            </div>
+
+            {/* Concise pair title with interaction arrow symbol (⇄) */}
+            <h3 className="mt-1 flex flex-wrap items-center gap-2 text-lg font-semibold text-slate-900">
+              <span>{leftTitle}</span>
+              <ArrowLeftRight
+                className="h-4 w-4 shrink-0 text-slate-500"
+                aria-hidden="true"
+              />
+              <span className="sr-only">and</span>
+              <span>{rightTitle}</span>
+            </h3>
+          </div>
         </div>
 
-        {/* Concise pair title with interaction arrow symbol (⇄) */}
-        <h3 className="mt-2 flex flex-wrap items-center gap-2 text-lg font-semibold text-slate-900">
-          <span>{leftTitle}</span>
-          <ArrowLeftRight
-            className="h-4 w-4 shrink-0 text-slate-500"
-            aria-hidden="true"
-          />
-          <span className="sr-only">and</span>
-          <span>{rightTitle}</span>
-        </h3>
-
-        {/* Interaction explanation directly underneath */}
-        {explanation && (
-          <p className="mt-2.5 text-sm text-slate-700 leading-relaxed prose-measure">
-            {explanation}
-          </p>
+        {/* Full written explanation (actionable guidance + clinical reason) */}
+        {(actionText || reasonText) && (
+          <div className="mt-3 space-y-1.5 sm:pl-[60px]">
+            {actionText && (
+              <p className="text-sm font-medium text-slate-800 leading-relaxed prose-measure">
+                {actionText}
+              </p>
+            )}
+            {showSeparateReason && (
+              <p className="text-sm text-slate-600 leading-relaxed prose-measure">
+                {reasonText}
+              </p>
+            )}
+          </div>
         )}
 
         {/* Conflicting sources side-by-side notes when applicable */}
@@ -507,6 +540,7 @@ export function CheckerView({
   onCheckSaved,
   onAskPharmacist,
 }: CheckerViewProps) {
+  const [inputMode, setInputMode] = useState<'meal' | 'quick'>('meal');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showMatrix, setShowMatrix] = useState(false);
@@ -517,13 +551,54 @@ export function CheckerView({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
 
-  // Transient photo scan state
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // Transient "Check a meal" photo, camera, and inline ingredient confirmation state
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const [scanningPhoto, setScanningPhoto] = useState(false);
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
   const [photoItems, setPhotoItems] = useState<PhotoExtractedItem[]>([]);
   const [photoNote, setPhotoNote] = useState('');
-  const [photoSheetOpen, setPhotoSheetOpen] = useState(false);
+  const [mealReviewActive, setMealReviewActive] = useState(false);
+  const [newIngredientText, setNewIngredientText] = useState('');
+
+  const stopCameraStream = useCallback(() => {
+    if (cameraStreamRef.current) {
+      for (const track of cameraStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      cameraStreamRef.current = null;
+    }
+    setCameraOpen(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (cameraStreamRef.current) {
+        for (const track of cameraStreamRef.current.getTracks()) {
+          track.stop();
+        }
+        cameraStreamRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    stopCameraStream();
+    setPhotoPreviewUrl(null);
+    setPhotoItems([]);
+    setPhotoNote('');
+    setMealReviewActive(false);
+    setNewIngredientText('');
+  }, [profileId, stopCameraStream]);
+
+  useEffect(() => {
+    if (cameraOpen && videoRef.current && cameraStreamRef.current) {
+      videoRef.current.srcObject = cameraStreamRef.current;
+    }
+  }, [cameraOpen]);
 
   // Close info popover on outside click or Escape
   useEffect(() => {
@@ -678,16 +753,11 @@ export function CheckerView({
     };
   };
 
-  const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
+  const extractIngredientsFromDataUrl = async (dataUrl: string, mimeType: string) => {
     setError(null);
     setScanningPhoto(true);
+    setPhotoPreviewUrl(dataUrl);
     try {
-      const { dataUrl, mimeType } = await preparePhotoForUpload(file);
-      setPhotoPreviewUrl(dataUrl);
       const extracted = await api.extractPhotoItems({
         imageBase64: dataUrl,
         mimeType,
@@ -696,22 +766,135 @@ export function CheckerView({
       const safeNote = typeof extracted?.note === 'string' ? extracted.note : '';
       setPhotoItems(safeItems);
       setPhotoNote(safeNote);
-      setPhotoSheetOpen(true);
+      setMealReviewActive(true);
+      setNewIngredientText('');
     } catch (err: unknown) {
       setPhotoPreviewUrl(null);
+      setMealReviewActive(false);
       setError(err instanceof Error ? err.message : 'Could not read that photo.');
     } finally {
       setScanningPhoto(false);
     }
   };
 
-  const handleConfirmPhotoItems = (names: string[]) => {
-    setPhotoSheetOpen(false);
+  const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    stopCameraStream();
+    try {
+      const { dataUrl, mimeType } = await preparePhotoForUpload(file);
+      await extractIngredientsFromDataUrl(dataUrl, mimeType);
+    } catch (err: unknown) {
+      setPhotoPreviewUrl(null);
+      setError(err instanceof Error ? err.message : 'Could not read that photo.');
+    }
+  };
+
+  const handleTakePhotoClick = async () => {
+    setError(null);
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+        cameraStreamRef.current = stream;
+        setCameraOpen(true);
+        return;
+      } catch {
+        // Camera permission unavailable or no webcam — fall back to native camera/file picker
+      }
+    }
+    cameraInputRef.current?.click();
+  };
+
+  const handleCaptureCameraFrame = async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      stopCameraStream();
+      cameraInputRef.current?.click();
+      return;
+    }
+    const MAX_DIM = 1600;
+    const scale = Math.min(1, MAX_DIM / Math.max(video.videoWidth, video.videoHeight));
+    const targetW = Math.max(1, Math.round(video.videoWidth * scale));
+    const targetH = Math.max(1, Math.round(video.videoHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      stopCameraStream();
+      return;
+    }
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    stopCameraStream();
+    await extractIngredientsFromDataUrl(dataUrl, 'image/jpeg');
+  };
+
+  const handleUpdateMealIngredient = (id: string, patch: Partial<PhotoExtractedItem>) => {
+    setPhotoItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+  };
+
+  const handleRemoveMealIngredient = (id: string) => {
+    setPhotoItems((prev) => prev.filter((it) => it.id !== id));
+  };
+
+  const handleAddMealIngredient = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parts = newIngredientText
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setPhotoItems((prev) => [
+      ...prev,
+      ...parts.map((name, idx) => ({
+        id: `manual_${Date.now()}_${idx}`,
+        name,
+        category: 'food' as const,
+        strengthOrAmount: '',
+        needsReview: false,
+        reviewReason: '',
+        confirmed: true,
+      })),
+    ]);
+    setNewIngredientText('');
+  };
+
+  const handleResetMealReview = () => {
+    stopCameraStream();
     setPhotoPreviewUrl(null);
-    const merged = mergeUniqueItems(selectedItems, names);
-    onSelectedItemsChange(merged);
+    setPhotoItems([]);
+    setPhotoNote('');
+    setMealReviewActive(false);
+    setNewIngredientText('');
+    setError(null);
+  };
+
+  const mealIngredientNames = useMemo(() => {
+    const names = photoItems
+      .map((it) => {
+        const name = typeof it?.name === 'string' ? it.name.trim() : '';
+        const strength =
+          typeof it?.strengthOrAmount === 'string' ? it.strengthOrAmount.trim() : '';
+        return strength ? `${name} ${strength}`.trim() : name;
+      })
+      .filter(Boolean);
+    return mergeUniqueItems([], names);
+  }, [photoItems]);
+
+  const handleCheckMealIngredients = () => {
+    if (mealIngredientNames.length === 0) {
+      setError('Add or confirm at least one ingredient before checking.');
+      return;
+    }
+    onSelectedItemsChange(mealIngredientNames);
     onQueryTextChange('');
-    runAnalysis(merged);
+    void runAnalysis(mealIngredientNames);
   };
 
   // Deduplicate and sort distinct findings by severity descending, formatting concise titles
@@ -789,6 +972,7 @@ export function CheckerView({
   const handleViewSavedCheck = (chk: CheckRecord) => {
     setError(null);
     setShowMatrix(false);
+    setInputMode('quick');
     onSelectedItemsChange(chk.queryItems);
     onQueryTextChange('');
     onResultChange(chk.resultJson);
@@ -797,6 +981,7 @@ export function CheckerView({
 
   const handleCheckAgain = (chk: CheckRecord) => {
     setHistoryOpen(false);
+    setInputMode('quick');
     onSelectedItemsChange(chk.queryItems);
     onQueryTextChange('');
     void runAnalysis(chk.queryItems);
@@ -820,127 +1005,394 @@ export function CheckerView({
       </div>
 
       <section className="rounded-xl border border-slate-200 bg-white p-6">
-        <form onSubmit={handleSubmit}>
-          <div className="relative flex items-center gap-1.5" ref={infoWrapperRef}>
-            <label htmlFor="checker-input" className="text-sm font-medium text-slate-800">
-              Search for foods, drinks, supplements, and more
-            </label>
-            <button
-              type="button"
-              onClick={() => setInfoOpen((o) => !o)}
-              aria-label="Search tips"
-              aria-expanded={infoOpen}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0F766E]/40"
-            >
-              <Info className="h-4 w-4" aria-hidden="true" />
-            </button>
+        {/* Two-mode horizontal navigation tabs: Check a meal & Quick check */}
+        <HorizontalTabs<'meal' | 'quick'>
+          idPrefix="checker-mode"
+          ariaLabel="Interaction check options"
+          activeId={inputMode}
+          items={[
+            { id: 'meal', label: 'Check a meal', icon: Camera },
+            { id: 'quick', label: 'Quick check', icon: Search },
+          ]}
+          onChange={(nextMode) => {
+            if (nextMode === 'quick') {
+              stopCameraStream();
+            }
+            setInputMode(nextMode);
+            setError(null);
+          }}
+        />
 
-            {infoOpen && (
-              <div
-                role="tooltip"
-                className="absolute left-0 top-full z-20 mt-1.5 max-w-xs rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700 shadow-md"
-              >
-                Separate multiple items with commas. Brand names and meals work too.
+        {/* Hidden file inputs for Check a meal */}
+        <input
+          ref={cameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="hidden"
+          onChange={handlePhotoSelected}
+        />
+        <input
+          ref={uploadInputRef}
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          className="hidden"
+          onChange={handlePhotoSelected}
+        />
+
+        {inputMode === 'meal' ? (
+          <div
+            id="checker-mode-panel-meal"
+            className="mt-5"
+            role="tabpanel"
+            aria-labelledby="checker-mode-tab-meal"
+          >
+            {cameraOpen ? (
+              <div className="space-y-4">
+                <div className="overflow-hidden rounded-lg border border-slate-200 bg-slate-950">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="max-h-[340px] w-full object-contain"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleCaptureCameraFrame}
+                    className="inline-flex min-h-[46px] items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#0D5F59] whitespace-nowrap"
+                  >
+                    <Camera className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>Capture photo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopCameraStream}
+                    className="inline-flex min-h-[42px] items-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : scanningPhoto ? (
+              <div className="flex items-center gap-3 py-4 text-sm text-slate-700">
+                <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[#0F766E]" aria-hidden="true" />
+                <span>Identifying ingredients from your photo…</span>
+              </div>
+            ) : mealReviewActive ? (
+              <div className="space-y-5">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="flex items-start gap-4">
+                    {photoPreviewUrl && (
+                      <img
+                        src={photoPreviewUrl}
+                        alt="Meal photo being reviewed"
+                        className="h-20 w-20 shrink-0 rounded-lg border border-slate-200 object-cover"
+                      />
+                    )}
+                    <div>
+                      <h2 className="text-base font-semibold text-slate-900">
+                        Confirm ingredients before checking
+                      </h2>
+                      <p className="mt-1 text-sm text-slate-600 prose-measure">
+                        Confirm, edit, remove, or add any missing ingredients. Your photo is not saved.
+                      </p>
+                      {photoNote && (
+                        <p className="mt-1.5 text-xs text-slate-500 prose-measure">{photoNote}</p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={handleTakePhotoClick}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Retake</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => uploadInputRef.current?.click()}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Upload photo</span>
+                    </button>
+                  </div>
+                </div>
+
+                {photoItems.length === 0 ? (
+                  <p className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
+                    No ingredients identified yet. Add ingredients below to check them against your medicines.
+                  </p>
+                ) : (
+                  <ul className="space-y-2.5" aria-label="Identified ingredients">
+                    {photoItems.map((item) => (
+                      <li
+                        key={item.id}
+                        className={`flex flex-col gap-2.5 rounded-lg border p-3 sm:flex-row sm:items-center sm:justify-between ${
+                          item.needsReview && !item.confirmed
+                            ? 'border-amber-300 bg-[#FFFBEB]'
+                            : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                            <input
+                              type="text"
+                              value={item.name}
+                              onChange={(e) =>
+                                handleUpdateMealIngredient(item.id, {
+                                  name: e.target.value,
+                                  confirmed: false,
+                                })
+                              }
+                              aria-label="Ingredient name"
+                              placeholder="Ingredient name"
+                              className="min-h-[38px] w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none sm:flex-1"
+                            />
+                            {item.strengthOrAmount && (
+                              <input
+                                type="text"
+                                value={item.strengthOrAmount}
+                                onChange={(e) =>
+                                  handleUpdateMealIngredient(item.id, {
+                                    strengthOrAmount: e.target.value,
+                                    confirmed: false,
+                                  })
+                                }
+                                aria-label="Amount or strength"
+                                placeholder="Amount (optional)"
+                                className="min-h-[38px] w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-700 focus:border-[#0F766E] focus:outline-none sm:w-40"
+                              />
+                            )}
+                          </div>
+                          {item.needsReview && !item.confirmed && (
+                            <p className="text-xs font-medium text-[#B45309]">
+                              Double-check: {item.reviewReason || 'Ingredient was partly unclear.'}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleUpdateMealIngredient(item.id, {
+                                confirmed: !item.confirmed,
+                                needsReview: false,
+                              })
+                            }
+                            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
+                              item.confirmed
+                                ? 'border-emerald-300 bg-[#F0FDF4] text-[#15803D]'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>{item.confirmed ? 'Confirmed' : 'Confirm'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveMealIngredient(item.id)}
+                            aria-label={`Remove ${item.name || 'ingredient'}`}
+                            className="inline-flex min-h-[38px] items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
+                          >
+                            <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Remove</span>
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {/* Add missing ingredient */}
+                <form onSubmit={handleAddMealIngredient} className="flex flex-col gap-2.5 sm:flex-row">
+                  <input
+                    type="text"
+                    value={newIngredientText}
+                    onChange={(e) => setNewIngredientText(e.target.value)}
+                    placeholder="Add a missing ingredient (e.g., spinach, dressing, grapefruit)"
+                    aria-label="Add an ingredient"
+                    className="min-h-[42px] flex-1 rounded-lg border border-slate-300 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!newIngredientText.trim()}
+                    className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>Add ingredient</span>
+                  </button>
+                </form>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
+                  <button
+                    type="button"
+                    onClick={handleResetMealReview}
+                    className="text-sm font-medium text-slate-600 hover:text-slate-900"
+                  >
+                    Start over
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={loading || mealIngredientNames.length === 0}
+                    onClick={handleCheckMealIngredients}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2 text-sm font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                    <span>{loading ? 'Checking…' : 'Check interactions'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <p className="text-sm text-slate-600 prose-measure">
+                  Take a photo of your meal or drink to identify ingredients and review them before checking against your medicines.
+                </p>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={loading || scanningPhoto}
+                    onClick={handleTakePhotoClick}
+                    className="inline-flex min-h-[48px] items-center justify-center gap-2.5 rounded-lg bg-[#0F766E] px-6 py-3 text-base font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <Camera className="h-5 w-5 shrink-0" aria-hidden="true" />
+                    <span>Take a photo</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={loading || scanningPhoto}
+                    onClick={() => uploadInputRef.current?.click()}
+                    className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <Upload className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>Upload photo</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>
-
-          <div className="mt-3 flex flex-col gap-3 sm:flex-row">
-            <div className="relative flex-1">
-              <Search
-                className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
-                aria-hidden="true"
-              />
-              <input
-                id="checker-input"
-                type="text"
-                value={queryText}
-                onChange={(e) => handleInputChange(e.target.value)}
-                placeholder="For example: grapefruit juice, Advil, Caesar salad"
-                className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white pl-10 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
-              />
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                className="hidden"
-                onChange={handlePhotoSelected}
-              />
-              <button
-                type="button"
-                disabled={scanningPhoto || loading}
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
-              >
-                {scanningPhoto ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Camera className="h-4 w-4" aria-hidden="true" />
-                )}
-                <span>{scanningPhoto ? 'Reading…' : 'Scan photo'}</span>
-              </button>
-
-              <button
-                type="submit"
-                disabled={loading || scanningPhoto}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2 text-sm font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60 whitespace-nowrap"
-              >
-                {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                <span>{loading ? 'Checking…' : 'Check interactions'}</span>
-              </button>
-            </div>
-          </div>
-        </form>
-
-        {/* Selected items as removable wrapping chips */}
-        {selectedItems.length > 0 && (
-          <div className="mt-4 space-y-2">
-            <div className="flex flex-wrap items-center gap-2" aria-label="Selected items">
-              {selectedItems.map((item) => (
-                <span
-                  key={item}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#0F766E]/35 bg-[#0F766E]/8 py-1.5 pl-3.5 pr-2 text-sm font-medium text-[#0F766E]"
+        ) : (
+          <div
+            id="checker-mode-panel-quick"
+            className="mt-5"
+            role="tabpanel"
+            aria-labelledby="checker-mode-tab-quick"
+          >
+            <form onSubmit={handleSubmit}>
+              <div className="relative flex items-center gap-1.5" ref={infoWrapperRef}>
+                <label htmlFor="checker-input" className="text-sm font-medium text-slate-800">
+                  Search for foods, drinks, supplements, and more
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setInfoOpen((o) => !o)}
+                  aria-label="Search tips"
+                  aria-expanded={infoOpen}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0F766E]/40"
                 >
-                  <span>{item}</span>
+                  <Info className="h-4 w-4" aria-hidden="true" />
+                </button>
+
+                {infoOpen && (
+                  <div
+                    role="tooltip"
+                    className="absolute left-0 top-full z-20 mt-1.5 max-w-xs rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700 shadow-md"
+                  >
+                    Separate multiple items with commas. Brand names and meals work too.
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-3 flex flex-col gap-3 sm:flex-row">
+                <div className="relative flex-1">
+                  <Search
+                    className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="checker-input"
+                    type="text"
+                    value={queryText}
+                    onChange={(e) => handleInputChange(e.target.value)}
+                    placeholder="For example: grapefruit juice, Advil, Caesar salad"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white pl-10 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="submit"
+                    disabled={loading || scanningPhoto}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2 text-sm font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                    <span>{loading ? 'Checking…' : 'Check interactions'}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            {/* Selected items as removable wrapping chips */}
+            {selectedItems.length > 0 && (
+              <div className="mt-4 space-y-2">
+                <div className="flex flex-wrap items-center gap-2" aria-label="Selected items">
+                  {selectedItems.map((item) => (
+                    <span
+                      key={item}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#0F766E]/35 bg-[#0F766E]/8 py-1.5 pl-3.5 pr-2 text-sm font-medium text-[#0F766E]"
+                    >
+                      <span>{item}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveChip(item)}
+                        aria-label={`Remove ${item}`}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[#0F766E] hover:bg-[#0F766E]/15"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                <div>
                   <button
                     type="button"
-                    onClick={() => handleRemoveChip(item)}
-                    aria-label={`Remove ${item}`}
-                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[#0F766E] hover:bg-[#0F766E]/15"
+                    onClick={handleClearAll}
+                    className="text-xs font-medium text-[#0F766E] hover:underline"
                   >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    Clear all
                   </button>
-                </span>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+              <span>Try:</span>
+              {QUICK_EXAMPLES.map((ex) => (
+                <button
+                  key={ex}
+                  type="button"
+                  onClick={() => handleExampleClick(ex)}
+                  className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200 hover:text-slate-900"
+                >
+                  {ex}
+                </button>
               ))}
-            </div>
-            <div>
-              <button
-                type="button"
-                onClick={handleClearAll}
-                className="text-xs font-medium text-[#0F766E] hover:underline"
-              >
-                Clear all
-              </button>
             </div>
           </div>
         )}
-
-        <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-slate-600">
-          <span>Try:</span>
-          {QUICK_EXAMPLES.map((ex) => (
-            <button
-              key={ex}
-              type="button"
-              onClick={() => handleExampleClick(ex)}
-              className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200 hover:text-slate-900"
-            >
-              {ex}
-            </button>
-          ))}
-        </div>
 
         {error && (
           <div
@@ -1046,20 +1498,6 @@ export function CheckerView({
             ))}
           </div>
         </section>
-      )}
-
-      {photoSheetOpen && (
-        <PhotoReviewSheet
-          open={photoSheetOpen}
-          imageUrl={photoPreviewUrl}
-          note={photoNote}
-          initialItems={photoItems}
-          onClose={() => {
-            setPhotoSheetOpen(false);
-            setPhotoPreviewUrl(null);
-          }}
-          onConfirmItems={handleConfirmPhotoItems}
-        />
       )}
 
       {/* Check history side panel */}

@@ -14,6 +14,7 @@ import { formatReadableDate, getLocalTodayDate } from '../lib/dateTime.ts';
 interface RecordsVisitsViewProps {
   profile: PatientProfile;
   notes: ConsultationNote[];
+  embedded?: boolean;
 }
 
 function renderStructuredNoteBody(fullText: string, printMode = false) {
@@ -75,6 +76,7 @@ function renderStructuredNoteBody(fullText: string, printMode = false) {
 export function RecordsVisitsView({
   profile,
   notes,
+  embedded = false,
 }: RecordsVisitsViewProps) {
   const [expandedNoteId, setExpandedNoteId] = useState<string | null>(null);
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
@@ -160,10 +162,12 @@ export function RecordsVisitsView({
 
   return (
     <div className="space-y-6">
-      <div className="no-print flex flex-wrap items-start justify-between gap-4">
+      <div className="no-print flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-slate-900 sm:text-3xl">Pharmacist Notes</h1>
-          <p className="mt-1.5 text-base text-slate-600 prose-measure">
+          {!embedded && (
+            <h1 className="text-2xl font-semibold text-slate-900 sm:text-3xl">Pharmacist Notes</h1>
+          )}
+          <p className={`${embedded ? '' : 'mt-1.5 '}text-base text-slate-600 prose-measure`}>
             Review notes and instructions from your pharmacy consultations.
           </p>
         </div>

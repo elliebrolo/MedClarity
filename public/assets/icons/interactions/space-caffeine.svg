@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Steam lines -->
+  <line x1="47" y1="33" x2="47" y2="43" stroke="#EA580C" stroke-width="5.5" stroke-linecap="round" />
+  <line x1="60" y1="33" x2="60" y2="43" stroke="#EA580C" stroke-width="5.5" stroke-linecap="round" />
+  <!-- Coffee mug handle -->
+  <path d="M73 56 H79 C84 56 87 59.5 87 64.5 C87 69.5 84 73 79 73 H73" stroke="#C2410C" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Coffee mug body -->
+  <path d="M35 50 H73 V71 C73 80 66 86.5 57.5 86.5 H50.5 C42 86.5 35 80 35 71 V50 Z" fill="#FEF3C7" stroke="#C2410C" stroke-width="6" stroke-linejoin="round" />
+  <!-- Spacing clock badge (bottom right) -->
+  <circle cx="81" cy="81" r="16" fill="#FFFFFF" stroke="#B45309" stroke-width="5.5" />
+  <path d="M81 73 V81 L87 85" stroke="#B45309" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Amber spacing ring (no prohibition slash) -->
+  <circle cx="64" cy="64" r="54" stroke="#D97706" stroke-width="10" />
+</svg>

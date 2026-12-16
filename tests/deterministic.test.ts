@@ -5,6 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { applyCheckerGuardrails } from '../server/checker.ts';
 import {
+  getInteractionIconMeta,
+  INTERACTION_ICON_CATALOG,
+} from '../shared/interactionIcons.ts';
+import {
   addMedication,
   addSymptom,
   connectPharmacyProfile,
@@ -493,4 +497,143 @@ test('Checker guardrails verify FDA quotes, enforce URL allowlist, downgrade uns
     'not_enough_evidence',
     'Unsupported negative must be downgraded to not_enough_evidence'
   );
+  assert.equal(grapefruitFinding.iconCategory, 'avoid-grapefruit');
+  assert.equal(seaMossFinding.iconCategory, 'neutral-unknown');
 });
+
+test('Interaction icon mapping distinguishes avoidance vs spacing and references valid SVG files', () => {
+  // Every catalog SVG asset must exist under public/
+  for (const meta of Object.values(INTERACTION_ICON_CATALOG)) {
+    const filePath = path.join(process.cwd(), 'public', meta.src.replace(/^\//, ''));
+    assert.equal(fs.existsSync(filePath), true, `Missing SVG icon file: ${filePath}`);
+  }
+
+  // Spacing outcomes NEVER receive a prohibition icon, even if raw model mislabels as avoid-*
+  const coffeeSpacing = getInteractionIconMeta({
+    outcome: 'space_apart',
+    iconCategory: 'avoid-caffeine',
+    itemA: 'Morning coffee',
+    itemB: 'Levothyroxine',
+    headline: 'Wait after levothyroxine before drinking coffee',
+    action: 'Take levothyroxine first, then wait 30 to 60 minutes before coffee.',
+    whenToTakeIt: 'Wait 30 to 60 minutes.',
+    shortReason: 'Coffee lowers thyroid medicine absorption.',
+  });
+  assert.equal(coffeeSpacing.category, 'space-caffeine');
+  assert.equal(coffeeSpacing.isProhibition, false);
+
+  const calciumSpacing = getInteractionIconMeta({
+    outcome: 'space_apart',
+    iconCategory: 'avoid-dairy',
+    itemA: 'Calcium-fortified oat milk',
+    itemB: 'Levothyroxine',
+    headline: 'Take levothyroxine and calcium 4 hours apart',
+    action: 'Wait at least 4 hours between levothyroxine and calcium.',
+    whenToTakeIt: 'Separate by at least 4 hours.',
+    shortReason: 'Calcium binds levothyroxine in the stomach.',
+  });
+  assert.equal(calciumSpacing.category, 'space-dairy-calcium');
+  assert.equal(calciumSpacing.isProhibition, false);
+
+  // Keep steady never receives a prohibition icon
+  const spinachSteady = getInteractionIconMeta({
+    outcome: 'keep_steady',
+    itemA: 'Spinach salad',
+    itemB: 'Warfarin',
+    headline: 'Keep vitamin K greens steady with warfarin',
+    action: 'Eat about the same amount each week.',
+    whenToTakeIt: 'Keep weekly amounts steady.',
+    shortReason: 'Sudden vitamin K changes affect INR.',
+  });
+  assert.equal(spinachSteady.category, 'consistent-vitamin-k');
+  assert.equal(spinachSteady.isProhibition, false);
+
+  // Probiotics 2-hour spacing, empty stomach, and take with food map cleanly
+  assert.equal(
+    getInteractionIconMeta({
+      outcome: 'space_apart',
+      itemA: 'Probiotic yogurt',
+      itemB: 'Antibiotic',
+      headline: 'Space yogurt and antibiotic by 2 hours',
+      action: 'Wait 2 hours between your antibiotic and yogurt or probiotics.',
+      whenToTakeIt: 'Separate by 2 hours.',
+      shortReason: 'Antibiotics can reduce live probiotic bacteria.',
+    }).category,
+    'space-probiotics-2h'
+  );
+  assert.equal(
+    getInteractionIconMeta({
+      outcome: 'space_apart',
+      itemA: 'Breakfast',
+      itemB: 'Levothyroxine',
+      headline: 'Take levothyroxine on an empty stomach',
+      action: 'Take with plain water before eating breakfast.',
+      whenToTakeIt: '30 to 60 minutes before food.',
+      shortReason: 'Food lowers thyroid medicine absorption.',
+    }).category,
+    'empty-stomach'
+  );
+  assert.equal(
+    getInteractionIconMeta({
+      outcome: 'space_apart',
+      itemA: 'Dinner',
+      itemB: 'Metformin',
+      headline: 'Take metformin with food',
+      action: 'Take metformin with meals to reduce stomach upset.',
+      whenToTakeIt: 'Take with breakfast and dinner.',
+      shortReason: 'Food helps prevent stomach irritation.',
+    }).category,
+    'take-with-food'
+  );
+
+  // True avoidance outcomes map to their matching prohibition SVGs
+  assert.equal(
+    getInteractionIconMeta({
+      outcome: 'avoid',
+      itemA: 'Grapefruit juice',
+      itemB: 'Atorvastatin',
+      headline: 'Avoid grapefruit juice with atorvastatin',
+      action: 'Skip grapefruit juice while taking atorvastatin.',
+      whenToTakeIt: 'Avoid together.',
+      shortReason: 'Raises muscle injury risk.',
+    }).category,
+    'avoid-grapefruit'
+  );
+  assert.equal(
+    getInteractionIconMeta({
+      outcome: 'avoid',
+      itemA: 'Lite Salt',
+      itemB: 'Lisinopril',
+      headline: 'Avoid potassium salt substitutes with lisinopril',
+      action: 'Avoid potassium salt substitutes.',
+      whenToTakeIt: 'Avoid combining.',
+      shortReason: 'Raises blood potassium too high.',
+    }).category,
+    'avoid-potassium-salt'
+  );
+  assert.equal(
+    getInteractionIconMeta({
+      outcome: 'avoid',
+      itemA: 'Alcohol',
+      itemB: 'Metformin',
+      headline: 'Avoid heavy alcohol with metformin',
+      action: 'Avoid heavy drinking while taking metformin.',
+      whenToTakeIt: 'Avoid heavy alcohol.',
+      shortReason: 'Raises lactic acidosis risk.',
+    }).category,
+    'avoid-alcohol'
+  );
+  assert.equal(
+    getInteractionIconMeta({
+      outcome: 'avoid',
+      itemA: 'Ibuprofen (Advil)',
+      itemB: 'Warfarin',
+      headline: 'Avoid ibuprofen with warfarin',
+      action: 'Do not combine ibuprofen with warfarin.',
+      whenToTakeIt: 'Avoid together.',
+      shortReason: 'Raises bleeding risk.',
+    }).category,
+    'avoid-medicine'
+  );
+});
+

@@ -35,6 +35,7 @@ import {
   getLocalTimeHHMM,
   getLocalTodayDate,
 } from '../lib/dateTime.ts';
+import { HorizontalTabs } from './HorizontalTabs.tsx';
 
 interface MedicationDiaryViewProps {
   profile: PatientProfile;
@@ -42,6 +43,7 @@ interface MedicationDiaryViewProps {
   diaryNotes: DiaryNote[];
   onBundleUpdated: (bundle: ProfileBundle) => void;
   onSendSummaryToPharmacist: (summaryText: string, periodLabel: string) => void;
+  embedded?: boolean;
 }
 
 type FeedItem =
@@ -89,6 +91,7 @@ export function MedicationDiaryView({
   diaryNotes = [],
   onBundleUpdated,
   onSendSummaryToPharmacist,
+  embedded = false,
 }: MedicationDiaryViewProps) {
   const profileId = profile.id;
   const todayStr = getLocalTodayDate();
@@ -481,8 +484,10 @@ export function MedicationDiaryView({
       <div className="no-print space-y-6">
         {/* Page Header: Title & Subtitle */}
         <div>
-          <h1 className="text-2xl font-semibold text-slate-900 sm:text-3xl">Health Diary</h1>
-          <p className="mt-1.5 text-base text-slate-600 prose-measure">
+          {!embedded && (
+            <h1 className="text-2xl font-semibold text-slate-900 sm:text-3xl">Health Diary</h1>
+          )}
+          <p className={`${embedded ? '' : 'mt-1.5 '}text-base text-slate-600 prose-measure`}>
             A daily record of your medicines, how you feel, and anything you want to remember.
           </p>
         </div>
@@ -1112,34 +1117,27 @@ export function MedicationDiaryView({
             {/* Modal Body */}
             <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
               {/* Timeframe Switcher */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-medium text-slate-600">Time range</span>
-                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-                  {(
-                    [
-                      ['all', 'All entries'],
-                      ['30', '30 days'],
-                      ['14', '14 days'],
-                      ['7', '7 days'],
-                    ] as const
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      disabled={summaryLoading}
-                      onClick={() => handleSelectSummaryPeriod(val)}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap disabled:opacity-60 ${
-                        summaryPeriod === val
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <HorizontalTabs<'all' | '30' | '14' | '7'>
+                idPrefix="diary-summary-range"
+                ariaLabel="Summary time range"
+                leadingLabel="Time range"
+                size="compact"
+                activeId={summaryPeriod}
+                items={[
+                  { id: 'all', label: 'All entries', disabled: summaryLoading },
+                  { id: '30', label: '30 days', disabled: summaryLoading },
+                  { id: '14', label: '14 days', disabled: summaryLoading },
+                  { id: '7', label: '7 days', disabled: summaryLoading },
+                ]}
+                onChange={handleSelectSummaryPeriod}
+              />
 
+              <div
+                id={`diary-summary-range-panel-${summaryPeriod}`}
+                role="tabpanel"
+                aria-labelledby={`diary-summary-range-tab-${summaryPeriod}`}
+                className="space-y-5"
+              >
               {summaryLoading ? (
                 <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-6 py-12 text-center">
                   <Loader2 className="h-7 w-7 animate-spin text-[#0F766E]" aria-hidden="true" />
@@ -1269,6 +1267,7 @@ export function MedicationDiaryView({
                   </div>
                 </>
               ) : null}
+              </div>
             </div>
 
             {/* Modal Footer: Optional Send to Pharmacist + Primary Print & Download */}

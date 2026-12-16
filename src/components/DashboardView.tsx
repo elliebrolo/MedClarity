@@ -20,15 +20,17 @@ import {
 
 export type DashboardTargetTab =
   | 'checker'
-  | 'medicines'
   | 'schedule'
-  | 'diary'
-  | 'records'
-  | 'contact';
+  | 'health:medicines'
+  | 'health:conditions'
+  | 'health:routine'
+  | 'health:diary'
+  | 'pharmacy:notes'
+  | 'pharmacy:questions';
 
 interface DashboardViewProps {
   bundle: ProfileBundle;
-  onNavigate: (tab: DashboardTargetTab) => void;
+  onNavigate: (target: DashboardTargetTab) => void;
 }
 
 function formatFullWeekdayDate(localDate: string): string {
@@ -120,7 +122,7 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
     Icon: typeof Pill;
   }> = [
     {
-      id: 'medicines',
+      id: 'health:medicines',
       title: 'My Medicines',
       subtitle:
         medications.length === 1
@@ -129,13 +131,13 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
       Icon: Pill,
     },
     {
-      id: 'diary',
+      id: 'health:diary',
       title: 'Health Diary',
       subtitle: 'Record how you’re feeling',
       Icon: NotebookText,
     },
     {
-      id: 'records',
+      id: 'pharmacy:notes',
       title: 'Pharmacist Notes',
       subtitle: overview.latestNote
         ? `Latest consultation: ${formatLongMonthDay(overview.latestNote.noteDate)}`
@@ -143,7 +145,7 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
       Icon: MessageSquare,
     },
     {
-      id: 'contact',
+      id: 'pharmacy:questions',
       title: 'Contact Pharmacy',
       subtitle: 'Message, call, or request an appointment',
       Icon: Mail,

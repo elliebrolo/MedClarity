@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Question mark -->
+  <path d="M49 52 C49 42.6 55.8 36 64.5 36 C73.2 36 79.5 41.8 79.5 49.5 C79.5 56 75.5 59.8 69.5 63 C65.8 65 64 67.5 64 72 V74" stroke="#475569" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="64" cy="89" r="5.5" fill="#475569" />
+  <!-- Neutral slate ring -->
+  <circle cx="64" cy="64" r="54" stroke="#64748B" stroke-width="10" />
+</svg>

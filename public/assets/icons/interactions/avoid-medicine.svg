@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <circle cx="64" cy="64" r="56" fill="#FFFFFF" />
+  <!-- Diagonal pill capsule -->
+  <g transform="rotate(-45 64 64)">
+    <rect x="34" y="49" width="60" height="30" rx="15" fill="#E2E8F0" stroke="#334155" stroke-width="6" />
+    <path d="M64 49 H79 C87.3 49 94 55.7 94 64 C94 72.3 87.3 79 79 79 H64 V49 Z" fill="#64748B" stroke="#334155" stroke-width="6" stroke-linejoin="round" />
+  </g>
+  <!-- Prohibition ring and slash -->
+  <circle cx="64" cy="64" r="54" stroke="#DC2626" stroke-width="10" />
+  <line x1="25.8" y1="25.8" x2="102.2" y2="102.2" stroke="#DC2626" stroke-width="10" />
+</svg>

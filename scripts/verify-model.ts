@@ -114,6 +114,57 @@ async function main() {
     );
   }
 
+  // 5. Interactions API multi-turn function calling + usage accounting check (REQUIRED)
+  const preflightTools = [
+    {
+      type: 'function' as const,
+      name: 'get_ping',
+      description: 'Return ping confirmation for preflight verification.',
+      parameters: {
+        type: 'object',
+        properties: { tag: { type: 'string' } },
+        required: ['tag'],
+      },
+    },
+  ];
+  const turn1 = await ai.interactions.create({
+    model: MODEL,
+    system_instruction: 'Always call get_ping with tag="ok" before answering.',
+    input: 'Verify tool calling.',
+    tools: preflightTools,
+    generation_config: { max_output_tokens: 256, thinking_level: 'low' },
+    store: false,
+  });
+  const fnCalls = (turn1.steps ?? []).filter(
+    (s): s is Extract<typeof s, { type: 'function_call' }> => s.type === 'function_call'
+  );
+  if (fnCalls.length === 0) {
+    throw new Error('Interactions API preflight did not return a function_call step.');
+  }
+  const resultSteps = fnCalls.map((c) => ({
+    type: 'function_result' as const,
+    call_id: c.id,
+    name: c.name,
+    result: JSON.stringify({ pong: c.arguments?.tag ?? 'ok' }),
+  }));
+  const turn2 = await ai.interactions.create({
+    model: MODEL,
+    system_instruction: 'Summarize the tool result in one short sentence.',
+    input: [
+      { type: 'user_input' as const, content: [{ type: 'text' as const, text: 'Verify tool calling.' }] },
+      ...(turn1.steps ?? []),
+      ...resultSteps,
+    ],
+    tools: preflightTools,
+    generation_config: { max_output_tokens: 128, thinking_level: 'low' },
+    store: false,
+  });
+  console.log(
+    `[5/5 Interactions Tool Calling] PASS: calls=${fnCalls.length} totalTokens=${
+      (turn1.usage?.total_tokens ?? 0) + (turn2.usage?.total_tokens ?? 0)
+    } output="${(turn2.output_text ?? '').trim()}"`
+  );
+
   console.log('PHASE 0 PREFLIGHT COMPLETE.');
 }
 

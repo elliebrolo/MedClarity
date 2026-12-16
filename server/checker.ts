@@ -1,3 +1,5 @@
+import Database from 'better-sqlite3';
+import crypto from 'crypto';
 import { Type } from '@google/genai';
 import {
   INTERACTION_ICON_CATEGORIES,
@@ -8,9 +10,20 @@ import type {
   InteractionAnalysisResult,
   InteractionFinding,
   InteractionIconCategory,
+  LlmExecutionType,
+  Medication,
   PairwiseMatrixCell,
+  PatientAllergy,
+  PatientMemory,
   SourceCitation,
 } from '../shared/types.ts';
+import { getAgentConfig, getAiExecutionMode } from './agentConfig.ts';
+import {
+  getCachedInteractionResult,
+  logLlmUsage,
+  setCachedInteractionResult,
+} from './agentDb.ts';
+import { canonicalizeFoodItem } from './foodCanonical.ts';
 import { GEMINI_MODEL, getGeminiClient, withTransientRetry } from './gemini.ts';
 import {
   BRAND_TO_GENERIC_MAP,
@@ -21,6 +34,9 @@ import {
   verifyQuoteInSourceText,
   type FdaLabelSnippet,
 } from './openfda.ts';
+
+export const CLEAR_NO_CONCERNS_MESSAGE =
+  'No relevant concerns found in the available information.';
 
 const OUTCOME_PRIORITY: Record<CheckerOutcome, number> = {
   avoid: 6,
@@ -36,7 +52,7 @@ export const OUTCOME_SHORT_LABEL: Record<CheckerOutcome, string> = {
   space_apart: 'Space apart',
   keep_steady: 'Keep steady',
   conflicting_sources: 'Conflicting sources',
-  not_enough_evidence: 'Not enough evidence',
+  not_enough_evidence: 'Needs clarification',
   no_known_conflict: 'No known conflict',
 };
 
@@ -56,7 +72,13 @@ const UNSTANDARDIZED_SUPPLEMENT_PATTERNS = [
   /unstandardized/i,
 ];
 
+const VAGUE_UNRECOGNIZED_PATTERNS = [
+  /^(stuff|things?|mystery|unknown|idk|n\/a|none|test\d*)$/i,
+  /^[^a-zA-Z]*$/,
+];
+
 interface SafetyFloorRule {
+  ruleId: string;
   drugPattern: RegExp;
   itemPattern: RegExp;
   minimumOutcome: CheckerOutcome;
@@ -75,8 +97,9 @@ interface SafetyFloorRule {
  */
 const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
   {
+    ruleId: 'statin_grapefruit',
     drugPattern: /atorvastatin|lipitor|simvastatin|zocor/i,
-    itemPattern: /grapefruit|paloma/i,
+    itemPattern: /grapefruit|paloma|pomelo/i,
     minimumOutcome: 'avoid',
     iconCategory: 'avoid-grapefruit',
     fdaKeywords: ['grapefruit', 'cyp3a4', 'myopathy'],
@@ -88,6 +111,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
       'Grapefruit blocks how your body breaks down this medicine, which raises the risk of muscle pain or injury.',
   },
   {
+    ruleId: 'warfarin_nsaid',
     drugPattern: /warfarin|coumadin|jantoven/i,
     itemPattern: /ibuprofen|advil|motrin|naproxen|aleve|nsaid/i,
     minimumOutcome: 'avoid',
@@ -101,6 +125,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
       'Taking ibuprofen with warfarin raises the chance of serious stomach or internal bleeding.',
   },
   {
+    ruleId: 'warfarin_stjohnswort',
     drugPattern: /warfarin|coumadin|jantoven/i,
     itemPattern: /st\.?\s*john'?s?\s*wort/i,
     minimumOutcome: 'avoid',
@@ -114,21 +139,23 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
       'St. John’s wort speeds up how your body clears warfarin, lowering your protection against blood clots.',
   },
   {
+    ruleId: 'levo_calcium',
     drugPattern: /levothyroxine|synthroid|levoxyl/i,
-    itemPattern: /calcium|tums|citracal|oat\s*milk|fortified/i,
+    itemPattern: /calcium|tums|citracal|oat\s*milk|fortified|milk|yogurt|cheese|dairy/i,
     minimumOutcome: 'space_apart',
     iconCategory: 'space-dairy-calcium',
     fdaKeywords: ['calcium', '4 hours', 'absorption', 'carbonate'],
     fallbackHeadline: 'Take levothyroxine and calcium 4 hours apart',
     fallbackAction:
-      'Take levothyroxine first with plain water, then wait at least 4 hours before calcium supplements or calcium-fortified drinks.',
+      'Take levothyroxine first with plain water, then wait at least 4 hours before calcium supplements or calcium-rich dairy and fortified drinks.',
     fallbackTiming: 'Separate by at least 4 hours.',
     fallbackReason:
       'Calcium binds to levothyroxine in your stomach so your body absorbs less thyroid medicine.',
   },
   {
+    ruleId: 'levo_coffee',
     drugPattern: /levothyroxine|synthroid|levoxyl/i,
-    itemPattern: /coffee|espresso|latte/i,
+    itemPattern: /coffee|espresso|latte|cappuccino|americano/i,
     minimumOutcome: 'space_apart',
     iconCategory: 'space-caffeine',
     fdaKeywords: ['empty stomach', '30 to 60', 'food', 'absorption', 'coffee'],
@@ -140,8 +167,9 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
       'Coffee and food can lower how much thyroid medicine your body absorbs.',
   },
   {
+    ruleId: 'warfarin_vitk',
     drugPattern: /warfarin|coumadin|jantoven/i,
-    itemPattern: /spinach|kale|caesar\s*salad|romaine|collard|vitamin\s*k/i,
+    itemPattern: /spinach|kale|caesar\s*salad|romaine|collard|swiss\s*chard|arugula|vitamin\s*k/i,
     minimumOutcome: 'keep_steady',
     iconCategory: 'consistent-vitamin-k',
     fdaKeywords: ['vitamin k', 'green', 'diet', 'consistent', 'inr'],
@@ -153,6 +181,7 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
       'Sudden large changes in vitamin K from dark leafy greens or romaine can make warfarin work differently.',
   },
   {
+    ruleId: 'acei_potassium_salt',
     drugPattern: /lisinopril|prinivil|zestril|losartan|valsartan|enalapril/i,
     itemPattern: /salt\s*substitute|lite\s*salt|potassium\s*chloride|potassium\s*supplement/i,
     minimumOutcome: 'avoid',
@@ -166,8 +195,9 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
       'Both this medicine and potassium salt substitutes can raise potassium levels in your blood too high.',
   },
   {
+    ruleId: 'metformin_alcohol',
     drugPattern: /metformin|glucophage/i,
-    itemPattern: /heavy\s*alcohol|binge\s*drinking|liquor|vodka|whiskey|tequila|alcohol/i,
+    itemPattern: /heavy\s*alcohol|binge\s*drinking|liquor|vodka|whiskey|tequila|alcohol|wine|beer/i,
     minimumOutcome: 'avoid',
     iconCategory: 'avoid-alcohol',
     fdaKeywords: ['alcohol', 'lactic acidosis'],
@@ -180,12 +210,204 @@ const FDA_SAFETY_FLOOR_RULES: SafetyFloorRule[] = [
   },
 ];
 
+export interface ParsedQuickCheckResult {
+  items: string[];
+  unrecognizedItems: string[];
+  incompleteNotes: string[];
+}
+
+/**
+ * Deterministic Phase 1 parser for Quick check ("Identifying items…").
+ */
+export function parseQuickCheckItems(rawInput: string | string[]): ParsedQuickCheckResult {
+  const rawList = Array.isArray(rawInput)
+    ? rawInput
+    : rawInput.split(/[,;\n]+|\s+and\s+/i);
+
+  const seen = new Set<string>();
+  const items: string[] = [];
+  const unrecognizedItems: string[] = [];
+  const incompleteNotes: string[] = [];
+
+  for (const piece of rawList) {
+    const cleaned = piece.trim().replace(/\s+/g, ' ');
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    if (cleaned.length < 2 || VAGUE_UNRECOGNIZED_PATTERNS.some((re) => re.test(cleaned))) {
+      unrecognizedItems.push(cleaned);
+      incompleteNotes.push(`"${cleaned}" was not recognized as a specific food, drink, or medicine.`);
+      continue;
+    }
+
+    items.push(cleaned);
+    if (UNSTANDARDIZED_SUPPLEMENT_PATTERNS.some((re) => re.test(cleaned))) {
+      unrecognizedItems.push(cleaned);
+      incompleteNotes.push(
+        `"${cleaned}" is an unstandardized supplement with limited clinical interaction data.`
+      );
+    }
+  }
+
+  return { items, unrecognizedItems, incompleteNotes };
+}
+
+/**
+ * Checks whether any queried item matches a patient's recorded allergies deterministically.
+ */
+export function buildAllergyFindings(
+  queryItems: string[],
+  allergies: PatientAllergy[]
+): InteractionFinding[] {
+  const findings: InteractionFinding[] = [];
+  if (!allergies.length) return findings;
+
+  for (const allergy of allergies) {
+    const substance = allergy.substance.trim();
+    if (!substance) continue;
+    const subLow = substance.toLowerCase();
+    const subTokens = subLow.split(/\s+/).filter((t) => t.length >= 4);
+
+    const matchedItems = queryItems.filter((q) => {
+      const qLow = q.toLowerCase();
+      return qLow.includes(subLow) || subTokens.some((tok) => qLow.includes(tok));
+    });
+
+    if (matchedItems.length > 0) {
+      findings.push({
+        id: `allergy_${allergy.id}`,
+        itemA: matchedItems.join(', '),
+        itemB: `${substance} allergy`,
+        groupedItems: matchedItems,
+        outcome: 'avoid',
+        iconCategory: 'avoid-medicine',
+        headline: `Avoid ${matchedItems.join(', ')} due to recorded ${substance} allergy`,
+        action: `Your profile lists an allergy to ${substance}${
+          allergy.reaction ? ` (${allergy.reaction})` : ''
+        }. Avoid this item and check with your pharmacist or doctor.`,
+        whenToTakeIt: 'Avoid due to recorded allergy.',
+        shortReason: `Recorded allergy provenance: ${
+          allergy.provenance === 'pharmacy_record' ? 'Pharmacy record' : 'Confirmed by you'
+        }.`,
+        certaintyNote: 'Matched directly against your recorded allergies.',
+        conflictingExcerpts: null,
+        sources: [],
+      });
+    }
+  }
+
+  return findings;
+}
+
+/**
+ * Filters findings to actionable concerns only (avoid, space_apart, keep_steady,
+ * conflicting_sources, not_enough_evidence) and merges duplicate findings sharing the
+ * same medicine, outcome, and clinical rule/icon into one clear card.
+ */
+export function groupAndFilterActionableFindings(params: {
+  findings: InteractionFinding[];
+  activeMedications: string[];
+  queryItems: string[];
+  unrecognizedItems?: string[];
+  incompleteChecks?: string[];
+}): {
+  actionableFindings: InteractionFinding[];
+  overallOutcome: CheckerOutcome;
+  summaryHeadline: string;
+  summaryAction: string;
+} {
+  const actionableRaw = params.findings.filter((f) => f.outcome !== 'no_known_conflict');
+
+  const resolveMedKey = (finding: InteractionFinding): { medLabel: string; itemLabel: string } => {
+    const medMatch = params.activeMedications.find((m) => {
+      const low = m.toLowerCase();
+      const gen = resolveDrugSearchTerm(m);
+      const a = finding.itemA.toLowerCase();
+      const b = finding.itemB.toLowerCase();
+      return a.includes(low) || a.includes(gen) || b.includes(low) || b.includes(gen);
+    });
+    if (!medMatch) {
+      return { medLabel: finding.itemB, itemLabel: finding.itemA };
+    }
+    const aLow = finding.itemA.toLowerCase();
+    const mLow = medMatch.toLowerCase();
+    const mGen = resolveDrugSearchTerm(medMatch);
+    const aIsMed = aLow.includes(mLow) || aLow.includes(mGen);
+    return {
+      medLabel: medMatch,
+      itemLabel: aIsMed ? finding.itemB : finding.itemA,
+    };
+  };
+
+  const groupedMap = new Map<string, InteractionFinding>();
+
+  for (const f of actionableRaw) {
+    const { medLabel, itemLabel } = resolveMedKey(f);
+    const resolvedCategory = f.iconCategory ?? resolveInteractionIconCategory(f);
+    const groupKey = `${medLabel.toLowerCase()}::${f.outcome}::${resolvedCategory}`;
+    const existing = groupedMap.get(groupKey);
+    const incomingItems = f.groupedItems && f.groupedItems.length > 0 ? f.groupedItems : [itemLabel];
+
+    if (!existing) {
+      groupedMap.set(groupKey, {
+        ...f,
+        itemA: incomingItems.join(', '),
+        itemB: medLabel,
+        groupedItems: Array.from(new Set(incomingItems)),
+      });
+    } else {
+      const mergedItems = Array.from(
+        new Set([...(existing.groupedItems ?? [existing.itemA]), ...incomingItems])
+      );
+      const mergedSources = [...(existing.sources ?? [])];
+      const seenSrc = new Set(mergedSources.map((s) => `${s.url}|${s.excerpt}`));
+      for (const s of f.sources ?? []) {
+        const k = `${s.url}|${s.excerpt}`;
+        if (!seenSrc.has(k)) {
+          seenSrc.add(k);
+          mergedSources.push(s);
+        }
+      }
+      groupedMap.set(groupKey, {
+        ...existing,
+        itemA: mergedItems.join(', '),
+        groupedItems: mergedItems,
+        sources: mergedSources,
+      });
+    }
+  }
+
+  const actionableFindings = Array.from(groupedMap.values()).sort(
+    (a, b) => (OUTCOME_PRIORITY[b.outcome] ?? 0) - (OUTCOME_PRIORITY[a.outcome] ?? 0)
+  );
+
+  if (actionableFindings.length === 0) {
+    return {
+      actionableFindings: [],
+      overallOutcome: 'no_known_conflict',
+      summaryHeadline: CLEAR_NO_CONCERNS_MESSAGE,
+      summaryAction: CLEAR_NO_CONCERNS_MESSAGE,
+    };
+  }
+
+  const top = actionableFindings[0];
+  return {
+    actionableFindings,
+    overallOutcome: top.outcome,
+    summaryHeadline: top.headline,
+    summaryAction: top.action,
+  };
+}
+
 export interface GuardrailInput {
   activeMedications: string[];
   queryItems: string[];
   rawResult: InteractionAnalysisResult;
   fdaSnippets: Map<string, FdaLabelSnippet>;
   groundingSources: Array<{ title: string; url: string; snippet: string }>;
+  allergies?: PatientAllergy[];
 }
 
 /**
@@ -215,7 +437,6 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
     const medSnippet = findSnippetForName(f.itemA) ?? findSnippetForName(f.itemB);
     const otherItem = medSnippet && findSnippetForName(f.itemA) ? f.itemB : f.itemA;
 
-    // 1. Validate & ground every citation URL and verbatim excerpt
     const verifiedSources: SourceCitation[] = [];
     for (const src of f.sources ?? []) {
       const urlOk = isAllowedClinicalUrl(src.url);
@@ -224,7 +445,7 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
       const isFromGrounding = verifiedGroundUrls.has(src.url);
 
       if (!urlOk || (!isFromRetrievedFda && !isFromGrounding)) {
-        continue; // Drop unverified / hallucinated URLs
+        continue;
       }
 
       if (isFromRetrievedFda && medSnippet) {
@@ -239,7 +460,6 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
             verified: true,
           });
         } else {
-          // Strip fabricated quote and attach a genuine excerpt from the retrieved FDA label
           const extracted = extractRelevantFdaExcerpt(medSnippet, [
             otherItem,
             f.itemA,
@@ -275,7 +495,6 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
       }
     }
 
-    // If model forgot to attach the retrieved FDA label source for a covered medicine, attach it directly
     if (verifiedSources.length === 0 && medSnippet && medSnippet.combinedRawText.length > 40) {
       const extracted = extractRelevantFdaExcerpt(medSnippet, [otherItem, 'food', 'diet']);
       if (extracted.excerpt) {
@@ -298,7 +517,6 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
     let whenToTakeIt = f.whenToTakeIt || 'Follow your pharmacy schedule.';
     let certaintyNote = f.certaintyNote || '';
 
-    // 2. Downgrade unsupported 'no_known_conflict' to 'not_enough_evidence'
     const isUnstandardized =
       UNSTANDARDIZED_SUPPLEMENT_PATTERNS.some((re) => re.test(f.itemA) || re.test(f.itemB));
     if (outcome === 'no_known_conflict' && (verifiedSources.length === 0 || isUnstandardized)) {
@@ -315,7 +533,6 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
         'Evidence is missing or incomplete. Clear absence of proof is not proof of safety.';
     }
 
-    // 3. Enforce FDA warning safety floor when retrieved FDA text confirms a known interaction
     for (const rule of FDA_SAFETY_FLOOR_RULES) {
       const pairMatches =
         (rule.drugPattern.test(f.itemA) && rule.itemPattern.test(f.itemB)) ||
@@ -383,7 +600,7 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
     };
   });
 
-  // 4. Ensure no major safety-floor pair between activeMedications and queryItems was omitted completely
+  // Ensure all major safety-floor pairs are present
   for (const med of activeMedications) {
     for (const q of queryItems) {
       for (const rule of FDA_SAFETY_FLOOR_RULES) {
@@ -439,16 +656,55 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
     }
   }
 
+  // Add deterministic allergy matches
+  const allergyFindings = buildAllergyFindings(queryItems, input.allergies ?? []);
+  sanitizedFindings.unshift(...allergyFindings);
+
+  // Flag unstandardized supplements explicitly if not already flagged
+  const unrecognizedItems: string[] = [];
+  const incompleteChecks: string[] = [];
+  for (const q of queryItems) {
+    if (UNSTANDARDIZED_SUPPLEMENT_PATTERNS.some((re) => re.test(q))) {
+      unrecognizedItems.push(q);
+      incompleteChecks.push(
+        `"${q}" is an unstandardized supplement with limited clinical interaction data.`
+      );
+      const alreadyHas = sanitizedFindings.some(
+        (f) =>
+          (f.itemA.toLowerCase().includes(q.toLowerCase()) ||
+            f.itemB.toLowerCase().includes(q.toLowerCase())) &&
+          f.outcome === 'not_enough_evidence'
+      );
+      if (!alreadyHas) {
+        sanitizedFindings.push({
+          id: `unstd_${sanitizedFindings.length + 1}`,
+          itemA: q,
+          itemB: activeMedications[0] ?? 'Your medicines',
+          outcome: 'not_enough_evidence',
+          iconCategory: 'neutral-unknown',
+          headline: `Not enough evidence for ${q}`,
+          action:
+            'There is not enough reliable clinical evidence to confirm this supplement is safe with your medicines. Ask your pharmacist before taking it.',
+          whenToTakeIt: 'Check with your pharmacist first.',
+          shortReason:
+            'Unstandardized herbal and mushroom supplements are rarely tested in clinical interaction studies.',
+          certaintyNote: 'Evidence is incomplete; absence of proof is not proof of safety.',
+          conflictingExcerpts: null,
+          sources: [],
+        });
+      }
+    }
+  }
+
   // Sort findings by clinical priority descending
   sanitizedFindings.sort(
     (a, b) => OUTCOME_PRIORITY[b.outcome] - OUTCOME_PRIORITY[a.outcome]
   );
 
-  // Determine overall outcome
   const topFinding = sanitizedFindings[0];
   const overallOutcome: CheckerOutcome = topFinding ? topFinding.outcome : 'not_enough_evidence';
 
-  // Build clean pairwise matrix across queryItems x activeMedications
+  // Build pairwise matrix across queryItems x activeMedications
   const pairwiseMatrix: PairwiseMatrixCell[] = [];
   for (const q of queryItems) {
     for (const med of activeMedications) {
@@ -487,6 +743,8 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
       rawResult.summaryAction ||
       'Review these results with your pharmacist if you have questions.',
     checkedItems: queryItems,
+    unrecognizedItems,
+    incompleteChecks,
     findings: sanitizedFindings,
     pairwiseMatrix,
     evidenceNotice:
@@ -494,14 +752,277 @@ export function applyCheckerGuardrails(input: GuardrailInput): InteractionAnalys
   };
 }
 
-export async function analyzeInteractions(params: {
-  activeMedications: Array<{ name: string; genericName?: string; strength?: string }>;
+/**
+ * Computes a deterministic cache key incorporating medicines, allergies, canonical items,
+ * and rule/source versions so changes automatically invalidate stale cached checks.
+ */
+export function computeInteractionCacheKey(params: {
+  profileId: string;
+  activeMedications: Array<{
+    name: string;
+    genericName?: string;
+    strength?: string;
+    scheduledTimes?: string[];
+  }>;
+  allergies: PatientAllergy[];
   queryItems: string[];
-}): Promise<InteractionAnalysisResult> {
+  openFdaVersionHash?: string;
+}): { cacheKey: string; sourceVersion: string } {
+  const cfg = getAgentConfig();
+  const medSig = params.activeMedications
+    .map((m) =>
+      `${(m.genericName || m.name).toLowerCase().trim()}|${(m.strength ?? '').trim()}|${(
+        m.scheduledTimes ?? []
+      )
+        .slice()
+        .sort()
+        .join(',')}`
+    )
+    .sort()
+    .join(';');
+  const allergySig = params.allergies
+    .map((a) => `${a.substance.toLowerCase().trim()}|${a.severity}`)
+    .sort()
+    .join(';');
+  const itemSig = params.queryItems
+    .map((q) => `${canonicalizeFoodItem(q).canonicalKey}:${q.toLowerCase().trim()}`)
+    .sort()
+    .join(';');
+
+  const sourceVersion = `${cfg.safetyFloorVersion}|${cfg.promptSchemaVersion}|${
+    params.openFdaVersionHash ?? 'std'
+  }`;
+
+  const rawKey = `${params.profileId}||${medSig}||${allergySig}||${itemSig}||${sourceVersion}`;
+  const cacheKey = crypto.createHash('sha256').update(rawKey).digest('hex');
+  return { cacheKey, sourceVersion };
+}
+
+/**
+ * Fast, zero-token deterministic safety check used by Demo Mode, Meal Ideas screening,
+ * and the agent's check_interactions_deterministic tool.
+ */
+export function runDeterministicSafetyCheckOnly(params: {
+  activeMedications: Array<{ name: string; genericName?: string; strength?: string }>;
+  allergies?: PatientAllergy[];
+  queryItems: string[];
+  memories?: PatientMemory[];
+  unrecognizedItems?: string[];
+  incompleteChecks?: string[];
+}): InteractionAnalysisResult {
   const medNames = params.activeMedications.map((m) => m.name);
   const queryItems = params.queryItems.map((q) => q.trim()).filter(Boolean);
+  const base = applyCheckerGuardrails({
+    activeMedications: medNames,
+    queryItems,
+    allergies: params.allergies ?? [],
+    fdaSnippets: new Map(),
+    groundingSources: [],
+    rawResult: {
+      overallOutcome: 'no_known_conflict',
+      summaryHeadline: CLEAR_NO_CONCERNS_MESSAGE,
+      summaryAction: CLEAR_NO_CONCERNS_MESSAGE,
+      checkedItems: queryItems,
+      findings: [],
+      pairwiseMatrix: [],
+      evidenceNotice: '',
+    },
+  });
 
-  // Stage 1: Fetch official openFDA SPL labels for active medicines AND any drug/supplement names in queryItems
+  const { actionableFindings, overallOutcome, summaryHeadline, summaryAction } =
+    groupAndFilterActionableFindings({
+      findings: base.findings,
+      activeMedications: medNames,
+      queryItems,
+      unrecognizedItems: [
+        ...(base.unrecognizedItems ?? []),
+        ...(params.unrecognizedItems ?? []),
+      ],
+      incompleteChecks: [
+        ...(base.incompleteChecks ?? []),
+        ...(params.incompleteChecks ?? []),
+      ],
+    });
+
+  const { profileContextNotes, clarificationQuestion } = buildProfileContextNotes({
+    queryItems,
+    activeMedications: params.activeMedications,
+    allergies: params.allergies ?? [],
+    memories: params.memories ?? [],
+    actionableFindings,
+  });
+
+  return {
+    ...base,
+    overallOutcome,
+    summaryHeadline,
+    summaryAction,
+    findings: actionableFindings,
+    unrecognizedItems: Array.from(
+      new Set([...(base.unrecognizedItems ?? []), ...(params.unrecognizedItems ?? [])])
+    ),
+    incompleteChecks: Array.from(
+      new Set([...(base.incompleteChecks ?? []), ...(params.incompleteChecks ?? [])])
+    ),
+    profileContextNotes,
+    clarificationQuestion,
+    executionMode: 'deterministic_only',
+  };
+}
+
+export function buildProfileContextNotes(params: {
+  queryItems: string[];
+  activeMedications: Array<{ name: string; genericName?: string; scheduledTimes?: string[] }>;
+  allergies: PatientAllergy[];
+  memories: PatientMemory[];
+  actionableFindings: InteractionFinding[];
+}): { profileContextNotes: string[]; clarificationQuestion: string | null } {
+  const notes: string[] = [];
+  let clarificationQuestion: string | null = null;
+
+  const confirmedHabits = params.memories.filter(
+    (m) => m.status === 'confirmed' && m.sourceType === 'patient_confirmed'
+  );
+  const starterBreakfast = params.memories.find(
+    (m) => m.memoryKey === 'routine:meal_time:breakfast' && m.sourceType === 'template_default'
+  );
+  const confirmedBreakfast = confirmedHabits.find(
+    (m) => m.memoryKey === 'routine:meal_time:breakfast'
+  );
+
+  const hasLevoSpacing = params.actionableFindings.some(
+    (f) =>
+      f.outcome === 'space_apart' &&
+      /levothyroxine|synthroid/i.test(`${f.itemA} ${f.itemB} ${f.headline}`)
+  );
+
+  if (hasLevoSpacing) {
+    const levoMed = params.activeMedications.find((m) =>
+      /levothyroxine|synthroid/i.test(`${m.name} ${m.genericName ?? ''}`)
+    );
+    const levoTime = levoMed?.scheduledTimes?.[0];
+    if (confirmedBreakfast && typeof confirmedBreakfast.structuredValue.time === 'string') {
+      notes.push(
+        `Based on your confirmed routine, breakfast is usually around ${confirmedBreakfast.structuredValue.time}${
+          levoTime ? ` and levothyroxine is scheduled at ${levoTime}` : ''
+        }.`
+      );
+    } else if (starterBreakfast) {
+      clarificationQuestion =
+        'Your usual breakfast time is still a starter default. Confirming your usual breakfast time in Routine helps tailor morning spacing reminders.';
+    }
+  }
+
+  for (const habit of confirmedHabits) {
+    if (habit.category === 'recurring_food') {
+      const itemKey = String(habit.structuredValue.canonicalKey ?? '');
+      const matchesQuery = params.queryItems.some(
+        (q) => canonicalizeFoodItem(q).canonicalKey === itemKey
+      );
+      if (matchesQuery) {
+        notes.push(`Matches your confirmed habit: ${habit.summaryText}.`);
+      }
+    }
+  }
+
+  if (params.allergies.length > 0 && params.actionableFindings.some((f) => f.id.startsWith('allergy_'))) {
+    notes.push('Checked against your recorded allergies.');
+  }
+
+  return {
+    profileContextNotes: Array.from(new Set(notes)).slice(0, 3),
+    clarificationQuestion,
+  };
+}
+
+export async function analyzeInteractions(params: {
+  db?: Database.Database;
+  profileId?: string;
+  activeMedications: Array<
+    Pick<Medication, 'name' | 'genericName' | 'strength'> & { scheduledTimes?: string[] }
+  >;
+  allergies?: PatientAllergy[];
+  memories?: PatientMemory[];
+  queryItems: string[];
+  unrecognizedItems?: string[];
+  incompleteChecks?: string[];
+  forceMode?: 'live' | 'demo';
+}): Promise<InteractionAnalysisResult> {
+  const startedMs = Date.now();
+  const cfg = getAgentConfig();
+  const medNames = params.activeMedications.map((m) => m.name);
+  const queryItems = params.queryItems.map((q) => q.trim()).filter(Boolean);
+  const allergies = params.allergies ?? [];
+  const memories = params.memories ?? [];
+  const activeMode = params.forceMode ?? getAiExecutionMode();
+
+  // Check explicit Interaction Result Cache first when DB & profileId are available
+  const { cacheKey, sourceVersion } = computeInteractionCacheKey({
+    profileId: params.profileId ?? 'anon',
+    activeMedications: params.activeMedications,
+    allergies,
+    queryItems,
+  });
+
+  if (params.db && params.profileId) {
+    const cached = getCachedInteractionResult(params.db, params.profileId, cacheKey);
+    if (cached) {
+      logLlmUsage(params.db, {
+        workflowName: 'interaction_check',
+        profileId: params.profileId,
+        model: GEMINI_MODEL,
+        executionMode: 'cache_hit',
+        latencyMs: Date.now() - startedMs,
+      });
+      // Re-attach fresh profile context notes even on cache hit
+      const { profileContextNotes, clarificationQuestion } = buildProfileContextNotes({
+        queryItems,
+        activeMedications: params.activeMedications,
+        allergies,
+        memories,
+        actionableFindings: cached.findings,
+      });
+      return {
+        ...cached,
+        profileContextNotes,
+        clarificationQuestion,
+        cacheHit: true,
+        executionMode: 'cache_hit',
+      };
+    }
+  }
+
+  // Demo Mode: zero Gemini tokens, identical deterministic safety floor + grouping + allergy checks
+  if (activeMode === 'demo') {
+    const demoResult = runDeterministicSafetyCheckOnly({
+      activeMedications: params.activeMedications,
+      allergies,
+      queryItems,
+      memories,
+      unrecognizedItems: params.unrecognizedItems,
+      incompleteChecks: params.incompleteChecks,
+    });
+    const finalized: InteractionAnalysisResult = {
+      ...demoResult,
+      cacheHit: false,
+      executionMode: 'demo_fixture',
+      evidenceNotice:
+        'Demo mode (saved examples) using deterministic FDA safety rules and your recorded allergies. Switch to Live mode for full live openFDA & Gemini lookup.',
+    };
+    if (params.db && params.profileId) {
+      setCachedInteractionResult(params.db, params.profileId, cacheKey, sourceVersion, finalized);
+      logLlmUsage(params.db, {
+        workflowName: 'interaction_check',
+        profileId: params.profileId,
+        model: GEMINI_MODEL,
+        executionMode: 'demo_fixture',
+        latencyMs: Date.now() - startedMs,
+      });
+    }
+    return finalized;
+  }
+
+  // Live Mode Stage 1: Fetch official openFDA SPL labels
   const fdaLookupTerms = new Set<string>();
   for (const m of params.activeMedications) {
     fdaLookupTerms.add(m.genericName || m.name);
@@ -527,187 +1048,226 @@ export async function analyzeInteractions(params: {
     })
   );
 
-  // Stage 2: Opportunistic Gemini Search Grounding (gracefully skipped if HTTP 429 quota limited)
-  const groundingSources: Array<{ title: string; url: string; snippet: string }> = [];
-  let groundingNotes = '';
-  const ai = getGeminiClient();
-
-  try {
-    const searchRes = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: `Briefly summarize verified FDA, NIH, or MedlinePlus food-drug or drug-drug interaction guidance for checking [${queryItems.join(', ')}] alongside [${medNames.join(', ')}]. Highlight any conflicting clinical studies or missing evidence.`,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
-    groundingNotes = (searchRes.text ?? '').slice(0, 1500);
-    const gm = searchRes.candidates?.[0]?.groundingMetadata;
-    const chunks = gm?.groundingChunks ?? [];
-    const supports = gm?.groundingSupports ?? [];
-    chunks.forEach((chunk, idx) => {
-      const web = chunk.web;
-      if (!web?.uri || !isAllowedClinicalUrl(web.uri)) return;
-      const relatedSupport = supports.find((s) => s.groundingChunkIndices?.includes(idx));
-      groundingSources.push({
-        title: web.title || 'Clinical source',
-        url: web.uri,
-        snippet: relatedSupport?.segment?.text || '',
-      });
-    });
-  } catch {
-    // Search grounding quota unavailable on current key; openFDA SPL retrieval remains primary evidence.
-  }
-
-  // Stage 3: Strict structured JSON synthesis using gemini-4-hydrogen
+  // Stage 2: Strict structured JSON synthesis using gemini-4-hydrogen with bounded output tokens
   const fdaContextBlocks = Array.from(new Set(fdaSnippets.values()))
     .map(
       (s) =>
-        `=== FDA LABEL: ${s.resolvedGeneric} (Brand: ${s.resolvedBrand}) ===\nURL: ${s.dailymedUrl}\n[Drug Interactions]: ${s.sections.drugInteractions.slice(0, 1800)}\n[Dosage & Administration]: ${s.sections.dosageAndAdministration.slice(0, 900)}\n[Warnings]: ${s.sections.warningsAndCautions.slice(0, 900)}\n[Patient Counseling]: ${s.sections.patientCounseling.slice(0, 700)}`
+        `=== FDA LABEL: ${s.resolvedGeneric} (Brand: ${s.resolvedBrand}) ===\nURL: ${s.dailymedUrl}\n[Drug Interactions]: ${s.sections.drugInteractions.slice(0, 1400)}\n[Dosage & Administration]: ${s.sections.dosageAndAdministration.slice(0, 700)}\n[Warnings]: ${s.sections.warningsAndCautions.slice(0, 700)}\n[Patient Counseling]: ${s.sections.patientCounseling.slice(0, 500)}`
     )
-    .join('\n\n');
+    .join('\n\n')
+    .slice(0, cfg.maxInputChars);
 
   const systemInstruction = `You are a careful clinical pharmacy information assistant for MedClarity.
-Write in calm, professional, Grades 6-8 plain language using everyday words. Avoid medical jargon and unexplained abbreviations.
-Follow these editing targets (never truncate essential medication conditions, quantities, timing gaps, or urgency):
-- Result heading: up to 8 words.
-- Main instruction (action): up to 30 words.
-- Supporting explanation (shortReason): up to 40 words.
-
-CRITICAL CLINICAL CLASSIFICATION RULES:
-1. Resolve brand names (e.g., Lipitor = atorvastatin, Synthroid = levothyroxine, Coumadin = warfarin, Advil = ibuprofen, Tums = calcium carbonate, Glucophage = metformin) and decompose hidden ingredients in meals/drinks (e.g., Caesar salad contains romaine lettuce with vitamin K; calcium-fortified oat milk latte contains calcium and coffee; Paloma cocktail contains grapefruit juice and alcohol; Lite Salt contains potassium chloride).
-2. Classify each relevant pair into EXACTLY ONE of these 6 outcomes:
-   - "avoid": Clear major interaction or dangerous combination (e.g., atorvastatin + large grapefruit juice; warfarin + ibuprofen/NSAID or St. John's wort; lisinopril + potassium chloride salt substitute; metformin + heavy alcohol).
-   - "space_apart": Safe if separated in time or taken with/without meals (e.g., levothyroxine + calcium 4 hours apart; levothyroxine + coffee 30-60 min apart; metformin + meal).
-   - "keep_steady": Do not stop eating it, just keep weekly amounts steady (e.g., warfarin + spinach, kale, or romaine lettuce / vitamin K foods).
-   - "conflicting_sources": Clinical studies and case reports disagree (e.g., warfarin + moderate cranberry juice or brewed green tea). Default to the safer practical action AND populate conflictingExcerpts with both differing views.
-   - "no_known_conflict": ONLY when a retrieved FDA label covers the active medicine AND standard everyday foods/items (like plain white rice or plain banana) have no known interaction with that medicine.
-   - "not_enough_evidence": ALWAYS use this for unstandardized herbal/mushroom/novel supplements (e.g., sea moss gel, lion's mane mushroom extract) or when no reliable FDA/clinical evidence exists. NEVER default missing evidence to "no_known_conflict".
-3. Choose "iconCategory" strictly matching the clinical "outcome" (NEVER assign an "avoid-*" prohibition icon to "space_apart", "keep_steady", "conflicting_sources", "not_enough_evidence", or "no_known_conflict"):
-   - For "avoid": "avoid-grapefruit", "avoid-alcohol", "avoid-dairy", "avoid-potassium-salt", "avoid-caffeine", "avoid-herbal", or "avoid-medicine".
-   - For "space_apart": "space-caffeine" (coffee/tea spacing), "space-dairy-calcium" (dairy/calcium/mineral spacing), "space-probiotics-2h" (yogurt/probiotic 2-hour spacing), "empty-stomach" (take with water before eating), "take-with-food" (take with meals), or "space-apart-general".
-   - For "keep_steady": "consistent-vitamin-k" (leafy greens / vitamin K) or "keep-steady-general".
-   - For "no_known_conflict": "neutral-no-conflict" (or "take-with-food" when specifically advising taking with meals).
-   - For "conflicting_sources": "neutral-conflicting".
-   - For "not_enough_evidence": "neutral-unknown".
-4. Citations & verbatim quotes:
-   - ONLY cite URLs explicitly provided in the FDA LABEL or WEB GROUNDING sections below. Never invent URLs.
-   - Copy "excerpt" verbatim from the provided FDA LABEL text below. Do not paraphrase inside quotes.
-5. Cover every checked query item against each relevant medicine in the patient's active list. If a query item has a conflict with 1 medicine and no issue with others, return the conflict finding(s) first; if a query item has no conflict with any medicine (supported negative) or missing evidence, return at least one clear finding per query item.`;
+Write in calm, plain language (Grades 6-8). Avoid unexplained jargon.
+Targets: heading <= 8 words, action <= 30 words, shortReason <= 40 words.
+CLASSIFICATION RULES:
+1. Resolve brands (Lipitor=atorvastatin, Synthroid=levothyroxine, Coumadin=warfarin, Advil=ibuprofen, Tums=calcium carbonate, Glucophage=metformin) and hidden ingredients (Caesar salad->romaine vitamin K; oat milk latte->calcium+coffee; Paloma->grapefruit+alcohol; Lite Salt->potassium chloride).
+2. Classify each relevant pair into EXACTLY ONE of: "avoid", "space_apart", "keep_steady", "conflicting_sources", "no_known_conflict", "not_enough_evidence".
+3. NEVER assign "avoid-*" icons to "space_apart", "keep_steady", "conflicting_sources", "not_enough_evidence", or "no_known_conflict".
+4. ONLY cite URLs explicitly provided in the FDA LABEL blocks below and copy excerpts verbatim.
+5. Focus on actionable concerns; if an item has no known interaction with a covered FDA medicine, classify as "no_known_conflict".`;
 
   const prompt = `PATIENT ACTIVE MEDICINES:
 ${params.activeMedications.map((m) => `- ${m.name} ${m.strength ?? ''}`.trim()).join('\n')}
+
+PATIENT RECORDED ALLERGIES:
+${allergies.length > 0 ? allergies.map((a) => `- ${a.substance} (${a.severity})`).join('\n') : '(None recorded)'}
 
 NEW ITEMS TO CHECK:
 ${queryItems.map((q) => `- ${q}`).join('\n')}
 
 RETRIEVED OFFICIAL FDA LABELS:
-${fdaContextBlocks || '(No FDA labels matched.)'}
+${fdaContextBlocks || '(No FDA labels matched.)'}`;
 
-${groundingNotes ? `ADDITIONAL GROUNDING NOTES:\n${groundingNotes}\nGROUNDING URLS:\n${groundingSources.map((g) => `- ${g.title}: ${g.url}`).join('\n')}` : ''}`;
+  let parsed: InteractionAnalysisResult;
+  let executionMode: LlmExecutionType = 'live';
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let thoughtTokens = 0;
 
-  const response = await withTransientRetry(() =>
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            overallOutcome: {
-              type: Type.STRING,
-              enum: [
-                'avoid',
-                'space_apart',
-                'keep_steady',
-                'conflicting_sources',
-                'no_known_conflict',
-                'not_enough_evidence',
-              ],
-            },
-            summaryHeadline: { type: Type.STRING },
-            summaryAction: { type: Type.STRING },
-            findings: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  itemA: { type: Type.STRING },
-                  itemB: { type: Type.STRING },
-                  outcome: {
-                    type: Type.STRING,
-                    enum: [
-                      'avoid',
-                      'space_apart',
-                      'keep_steady',
-                      'conflicting_sources',
-                      'no_known_conflict',
-                      'not_enough_evidence',
+  try {
+    const ai = getGeminiClient();
+    const response = await withTransientRetry(
+      () =>
+        ai.models.generateContent({
+          model: GEMINI_MODEL,
+          contents: prompt.slice(0, cfg.maxInputChars),
+          config: {
+            systemInstruction,
+            maxOutputTokens: cfg.checkerMaxOutputTokens,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                overallOutcome: {
+                  type: Type.STRING,
+                  enum: [
+                    'avoid',
+                    'space_apart',
+                    'keep_steady',
+                    'conflicting_sources',
+                    'no_known_conflict',
+                    'not_enough_evidence',
+                  ],
+                },
+                summaryHeadline: { type: Type.STRING },
+                summaryAction: { type: Type.STRING },
+                findings: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      itemA: { type: Type.STRING },
+                      itemB: { type: Type.STRING },
+                      outcome: {
+                        type: Type.STRING,
+                        enum: [
+                          'avoid',
+                          'space_apart',
+                          'keep_steady',
+                          'conflicting_sources',
+                          'no_known_conflict',
+                          'not_enough_evidence',
+                        ],
+                      },
+                      iconCategory: {
+                        type: Type.STRING,
+                        enum: [...INTERACTION_ICON_CATEGORIES],
+                      },
+                      headline: { type: Type.STRING },
+                      action: { type: Type.STRING },
+                      whenToTakeIt: { type: Type.STRING },
+                      shortReason: { type: Type.STRING },
+                      certaintyNote: { type: Type.STRING },
+                      conflictingExcerpts: {
+                        type: Type.OBJECT,
+                        nullable: true,
+                        properties: {
+                          sourceA: { type: Type.STRING },
+                          excerptA: { type: Type.STRING },
+                          sourceB: { type: Type.STRING },
+                          excerptB: { type: Type.STRING },
+                        },
+                      },
+                      sources: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            title: { type: Type.STRING },
+                            url: { type: Type.STRING },
+                            publisher: { type: Type.STRING },
+                            excerpt: { type: Type.STRING },
+                            section: { type: Type.STRING },
+                          },
+                          required: ['title', 'url', 'excerpt'],
+                        },
+                      },
+                    },
+                    required: [
+                      'itemA',
+                      'itemB',
+                      'outcome',
+                      'iconCategory',
+                      'headline',
+                      'action',
+                      'whenToTakeIt',
+                      'shortReason',
+                      'certaintyNote',
+                      'sources',
                     ],
                   },
-                  iconCategory: {
-                    type: Type.STRING,
-                    enum: [...INTERACTION_ICON_CATEGORIES],
-                  },
-                  headline: { type: Type.STRING },
-                  action: { type: Type.STRING },
-                  whenToTakeIt: { type: Type.STRING },
-                  shortReason: { type: Type.STRING },
-                  certaintyNote: { type: Type.STRING },
-                  conflictingExcerpts: {
-                    type: Type.OBJECT,
-                    nullable: true,
-                    properties: {
-                      sourceA: { type: Type.STRING },
-                      excerptA: { type: Type.STRING },
-                      sourceB: { type: Type.STRING },
-                      excerptB: { type: Type.STRING },
-                    },
-                  },
-                  sources: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        title: { type: Type.STRING },
-                        url: { type: Type.STRING },
-                        publisher: { type: Type.STRING },
-                        excerpt: { type: Type.STRING },
-                        section: { type: Type.STRING },
-                      },
-                      required: ['title', 'url', 'excerpt'],
-                    },
-                  },
                 },
-                required: [
-                  'itemA',
-                  'itemB',
-                  'outcome',
-                  'iconCategory',
-                  'headline',
-                  'action',
-                  'whenToTakeIt',
-                  'shortReason',
-                  'certaintyNote',
-                  'sources',
-                ],
               },
+              required: ['overallOutcome', 'summaryHeadline', 'summaryAction', 'findings'],
             },
           },
-          required: ['overallOutcome', 'summaryHeadline', 'summaryAction', 'findings'],
-        },
-      },
-    })
-  );
+        }),
+      cfg.maxRetries + 1
+    );
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as InteractionAnalysisResult;
+    const um = response.usageMetadata;
+    inputTokens = um?.promptTokenCount ?? 0;
+    outputTokens = um?.candidatesTokenCount ?? 0;
+    thoughtTokens = um?.thoughtsTokenCount ?? 0;
+    parsed = JSON.parse((response.text ?? '{}').trim()) as InteractionAnalysisResult;
+  } catch {
+    // Graceful deterministic fallback on transient model outage
+    executionMode = 'deterministic_only';
+    parsed = {
+      overallOutcome: 'no_known_conflict',
+      summaryHeadline: CLEAR_NO_CONCERNS_MESSAGE,
+      summaryAction: CLEAR_NO_CONCERNS_MESSAGE,
+      checkedItems: queryItems,
+      findings: [],
+      pairwiseMatrix: [],
+      evidenceNotice: '',
+    };
+  }
 
-  return applyCheckerGuardrails({
+  const guarded = applyCheckerGuardrails({
     activeMedications: medNames,
     queryItems,
+    allergies,
     rawResult: parsed,
     fdaSnippets,
-    groundingSources,
+    groundingSources: [],
   });
+
+  const { actionableFindings, overallOutcome, summaryHeadline, summaryAction } =
+    groupAndFilterActionableFindings({
+      findings: guarded.findings,
+      activeMedications: medNames,
+      queryItems,
+      unrecognizedItems: [
+        ...(guarded.unrecognizedItems ?? []),
+        ...(params.unrecognizedItems ?? []),
+      ],
+      incompleteChecks: [
+        ...(guarded.incompleteChecks ?? []),
+        ...(params.incompleteChecks ?? []),
+      ],
+    });
+
+  const { profileContextNotes, clarificationQuestion } = buildProfileContextNotes({
+    queryItems,
+    activeMedications: params.activeMedications,
+    allergies,
+    memories,
+    actionableFindings,
+  });
+
+  const finalResult: InteractionAnalysisResult = {
+    ...guarded,
+    overallOutcome,
+    summaryHeadline,
+    summaryAction,
+    findings: actionableFindings,
+    unrecognizedItems: Array.from(
+      new Set([...(guarded.unrecognizedItems ?? []), ...(params.unrecognizedItems ?? [])])
+    ),
+    incompleteChecks: Array.from(
+      new Set([...(guarded.incompleteChecks ?? []), ...(params.incompleteChecks ?? [])])
+    ),
+    profileContextNotes,
+    clarificationQuestion,
+    cacheHit: false,
+    executionMode,
+  };
+
+  if (params.db && params.profileId) {
+    setCachedInteractionResult(params.db, params.profileId, cacheKey, sourceVersion, finalResult);
+    logLlmUsage(params.db, {
+      workflowName: 'interaction_check',
+      profileId: params.profileId,
+      model: GEMINI_MODEL,
+      executionMode,
+      inputTokens,
+      outputTokens,
+      thoughtTokens,
+      latencyMs: Date.now() - startedMs,
+    });
+  }
+
+  return finalResult;
 }

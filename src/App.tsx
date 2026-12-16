@@ -58,6 +58,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [urgentHelpOpen, setUrgentHelpOpen] = useState(false);
   const [switchingError, setSwitchingError] = useState<string | null>(null);
+  const [togglingAiMode, setTogglingAiMode] = useState(false);
 
   // Ephemeral checker state (always cleared when switching patients)
   const [checkerQuery, setCheckerQuery] = useState('');
@@ -125,6 +126,22 @@ export default function App() {
     const fresh = await api.getProfileBundle(bundle.profile.id);
     setBundle(fresh);
   }, [bundle]);
+
+  const handleToggleAiMode = async () => {
+    if (!bundle || togglingAiMode) return;
+    const nextMode = bundle.aiMode === 'demo' ? 'live' : 'demo';
+    setTogglingAiMode(true);
+    setSwitchingError(null);
+    try {
+      await api.setAiMode(nextMode);
+      const fresh = await api.getProfileBundle(bundle.profile.id);
+      setBundle(fresh);
+    } catch {
+      setSwitchingError('Could not switch execution mode right now. Please try again.');
+    } finally {
+      setTogglingAiMode(false);
+    }
+  };
 
   const handleSwitchPatient = async () => {
     setSwitchingError(null);
@@ -460,6 +477,26 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={handleToggleAiMode}
+              disabled={togglingAiMode}
+              title={
+                bundle.aiMode === 'demo'
+                  ? 'Using saved demo examples (0 live AI tokens). Click to switch to Live mode.'
+                  : 'Using live AI mode with clinical guardrails. Click to switch to Demo mode.'
+              }
+              className={`hidden sm:inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap disabled:opacity-60 ${
+                bundle.aiMode === 'demo'
+                  ? 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100/70'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <span>
+                {bundle.aiMode === 'demo' ? 'Demo mode · Saved examples' : 'Live mode'}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setUrgentHelpOpen(true)}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-red-200 bg-[#FEF2F2] px-3 py-1.5 text-xs font-semibold text-[#DC2626] hover:bg-red-100 whitespace-nowrap lg:hidden"
             >
@@ -524,7 +561,11 @@ export default function App() {
 
         <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-8 sm:px-8">
           {activeTab === 'home' && (
-            <DashboardView bundle={bundle} onNavigate={handleDashboardNavigate} />
+            <DashboardView
+              bundle={bundle}
+              onNavigate={handleDashboardNavigate}
+              onBundleUpdated={setBundle}
+            />
           )}
 
           {activeTab === 'checker' && (
@@ -532,6 +573,10 @@ export default function App() {
               profileId={bundle.profile.id}
               medications={bundle.medications}
               checks={bundle.checks}
+              allergies={bundle.profile.allergies}
+              dietaryPreferences={bundle.profile.dietaryPreferences}
+              groceryReceipts={bundle.groceryReceipts}
+              availableGroceries={bundle.availableGroceries}
               queryText={checkerQuery}
               onQueryTextChange={setCheckerQuery}
               selectedItems={checkerItems}
@@ -539,6 +584,7 @@ export default function App() {
               result={checkerResult}
               onResultChange={setCheckerResult}
               onCheckSaved={refreshActiveBundle}
+              onBundleUpdated={setBundle}
               onAskPharmacist={(subj, b) => openPharmacistQuestion(subj, b, null)}
             />
           )}
@@ -577,6 +623,7 @@ export default function App() {
               notes={bundle.notes}
               messages={bundle.messages}
               appointments={bundle.appointments}
+              followUps={bundle.followUps}
               activeTab={pharmacyTab}
               onTabChange={setPharmacyTab}
               prefillQuestion={pharmacistPrefill}

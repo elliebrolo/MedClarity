@@ -14,29 +14,50 @@ import {
   Info,
   Loader2,
   Plus,
+  RefreshCw,
   Scale,
   Search,
   Upload,
+  Utensils,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getInteractionIconMeta } from '../../shared/interactionIcons.ts';
 import type {
+  AvailableGroceryItem,
   CheckRecord,
   CheckerOutcome,
+  GroceryReceipt,
   InteractionAnalysisResult,
   InteractionFinding,
+  MealSlot,
   Medication,
+  PatientAllergy,
   PhotoExtractedItem,
+  ProfileBundle,
 } from '../../shared/types.ts';
 import { api } from '../lib/api.ts';
-import { formatTime12h, getLocalTodayDate } from '../lib/dateTime.ts';
+import { formatTime12h, getLocalTimeHHMM, getLocalTodayDate } from '../lib/dateTime.ts';
 import { HorizontalTabs } from './HorizontalTabs.tsx';
+import { MealIdeasPanel } from './MealIdeasPanel.tsx';
+
+const CLEAR_NO_CONCERNS_MESSAGE =
+  'No relevant concerns found in the available information.';
+
+type CheckerLoadingPhase =
+  | 'idle'
+  | 'analyzing_photo'
+  | 'identifying_items'
+  | 'checking_sources';
 
 interface CheckerViewProps {
   profileId: string;
   medications: Medication[];
   checks: CheckRecord[];
+  allergies: PatientAllergy[];
+  dietaryPreferences: string[];
+  groceryReceipts: GroceryReceipt[];
+  availableGroceries: AvailableGroceryItem[];
   queryText: string;
   onQueryTextChange: (val: string) => void;
   selectedItems: string[];
@@ -44,6 +65,7 @@ interface CheckerViewProps {
   result: InteractionAnalysisResult | null;
   onResultChange: (res: InteractionAnalysisResult | null) => void;
   onCheckSaved: () => Promise<void>;
+  onBundleUpdated: (bundle: ProfileBundle) => void;
   onAskPharmacist: (prefillSubject: string, prefillBody: string) => void;
 }
 
@@ -531,6 +553,10 @@ export function CheckerView({
   profileId,
   medications,
   checks,
+  allergies,
+  dietaryPreferences,
+  groceryReceipts,
+  availableGroceries,
   queryText,
   onQueryTextChange,
   selectedItems,
@@ -538,11 +564,13 @@ export function CheckerView({
   result,
   onResultChange,
   onCheckSaved,
+  onBundleUpdated,
   onAskPharmacist,
 }: CheckerViewProps) {
-  const [inputMode, setInputMode] = useState<'meal' | 'quick'>('meal');
-  const [loading, setLoading] = useState(false);
+  const [inputMode, setInputMode] = useState<'meal' | 'quick' | 'ideas'>('meal');
+  const [loadingPhase, setLoadingPhase] = useState<CheckerLoadingPhase>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [lastFailedAction, setLastFailedAction] = useState<(() => void) | null>(null);
   const [showMatrix, setShowMatrix] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const infoWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -551,18 +579,50 @@ export function CheckerView({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
 
-  // Transient "Check a meal" photo, camera, and inline ingredient confirmation state
+  // Transient "Check a meal" photo, camera, inline ingredient confirmation, and Mark as eaten state
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
-  const [scanningPhoto, setScanningPhoto] = useState(false);
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
+  const [photoUploadedAt, setPhotoUploadedAt] = useState<string | null>(null);
   const [photoItems, setPhotoItems] = useState<PhotoExtractedItem[]>([]);
   const [photoNote, setPhotoNote] = useState('');
   const [mealReviewActive, setMealReviewActive] = useState(false);
   const [newIngredientText, setNewIngredientText] = useState('');
+  const [lastCheckId, setLastCheckId] = useState<string | null>(null);
+  const [lastCheckFromPhoto, setLastCheckFromPhoto] = useState(false);
+
+  // Explicit "Mark as eaten" state (eatenDate/eatenTime kept separate from photoUploadedAt)
+  const [markEatenOpen, setMarkEatenOpen] = useState(false);
+  const [eatenDate, setEatenDate] = useState(getLocalTodayDate());
+  const [eatenTime, setEatenTime] = useState(getLocalTimeHHMM());
+  const [eatenSlot, setEatenSlot] = useState<MealSlot>('breakfast');
+  const [savingEatenMeal, setSavingEatenMeal] = useState(false);
+  const [eatenMealSaved, setEatenMealSaved] = useState(false);
+
+  const isBusy = loadingPhase !== 'idle';
+  const scanningPhoto = loadingPhase === 'analyzing_photo';
+  const checkingInteractions =
+    loadingPhase === 'identifying_items' || loadingPhase === 'checking_sources';
+
+  const statusAnnouncement =
+    loadingPhase === 'analyzing_photo'
+      ? 'Analyzing your photo…'
+      : loadingPhase === 'identifying_items'
+      ? 'Identifying items…'
+      : loadingPhase === 'checking_sources'
+      ? 'Checking interaction sources…'
+      : '';
+
+  const inferSlot = (hhmm: string): MealSlot => {
+    const h = Number(hhmm.split(':')[0] ?? 12);
+    if (h >= 4 && h < 11) return 'breakfast';
+    if (h >= 11 && h < 16) return 'lunch';
+    if (h >= 16 && h < 22) return 'dinner';
+    return 'snack';
+  };
 
   const stopCameraStream = useCallback(() => {
     if (cameraStreamRef.current) {
@@ -588,10 +648,17 @@ export function CheckerView({
   useEffect(() => {
     stopCameraStream();
     setPhotoPreviewUrl(null);
+    setPhotoUploadedAt(null);
     setPhotoItems([]);
     setPhotoNote('');
     setMealReviewActive(false);
     setNewIngredientText('');
+    setLastCheckFromPhoto(false);
+    setLastCheckId(null);
+    setMarkEatenOpen(false);
+    setEatenMealSaved(false);
+    setError(null);
+    setLastFailedAction(null);
   }, [profileId, stopCameraStream]);
 
   useEffect(() => {
@@ -629,29 +696,67 @@ export function CheckerView({
     return () => document.removeEventListener('keydown', handleEsc);
   }, [historyOpen]);
 
-  const runAnalysis = async (itemsToRun: string[]) => {
+  const runAnalysis = async (
+    itemsToRun: string[],
+    options?: { fromMealPhoto?: boolean; parseFirst?: boolean }
+  ) => {
+    if (isBusy) return;
     const cleaned = itemsToRun.map((s) => s.trim()).filter(Boolean);
     if (cleaned.length === 0) {
       setError('Enter at least one food, drink, supplement, or medicine to check.');
+      setLastFailedAction(null);
       return;
     }
-    setLoading(true);
+
     setError(null);
+    setLastFailedAction(null);
     setShowMatrix(false);
+    setEatenMealSaved(false);
+
     try {
+      let queryItems = cleaned;
+      let unrecognizedItems: string[] = [];
+      let incompleteChecks: string[] = [];
+
+      // Step 1 for Quick check: "Identifying items…"
+      if (options?.parseFirst) {
+        setLoadingPhase('identifying_items');
+        const parsed = await api.parseQuickCheck(cleaned);
+        if (parsed.items.length === 0 && parsed.unrecognizedItems.length > 0) {
+          setError(
+            `We could not recognize "${parsed.unrecognizedItems.join(', ')}". Try a specific food, drink, supplement, or medicine name.`
+          );
+          setLastFailedAction(() => () => void runAnalysis(cleaned, options));
+          return;
+        }
+        queryItems = parsed.items.length > 0 ? parsed.items : cleaned;
+        unrecognizedItems = parsed.unrecognizedItems;
+        incompleteChecks = parsed.incompleteNotes;
+      }
+
+      // Step 2: "Checking interaction sources…"
+      setLoadingPhase('checking_sources');
       const resp = await api.analyzeInteractions({
         profileId,
-        queryItems: cleaned,
+        queryItems,
+        unrecognizedItems,
+        incompleteChecks,
         checkDate: getLocalTodayDate(),
       });
       onResultChange(resp.result);
+      setLastCheckId(resp.check.id);
+      setLastCheckFromPhoto(Boolean(options?.fromMealPhoto));
+      setMarkEatenOpen(false);
+      onBundleUpdated(resp.bundle);
       await onCheckSaved();
     } catch (err: unknown) {
+      // Preserve input and offer "Try again"
       setError(
         err instanceof Error ? err.message : 'Could not complete check. Please try again.'
       );
+      setLastFailedAction(() => () => void runAnalysis(cleaned, options));
     } finally {
-      setLoading(false);
+      setLoadingPhase('idle');
     }
   };
 
@@ -668,7 +773,6 @@ export function CheckerView({
   };
 
   const handleInputChange = (val: string) => {
-    // Convert comma/semicolon-separated entries into removable chips right away
     if (val.includes(',') || val.includes(';')) {
       const segments = val.split(/[,;]/);
       const completed = segments.slice(0, -1).map((s) => s.trim()).filter(Boolean);
@@ -684,17 +788,21 @@ export function CheckerView({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBusy) return;
     const itemsToCheck = commitDraftToChips(queryText);
-    runAnalysis(itemsToCheck);
+    void runAnalysis(itemsToCheck, { fromMealPhoto: false, parseFirst: true });
   };
 
   const handleExampleClick = (example: string) => {
+    if (isBusy) return;
     setError(null);
+    setLastFailedAction(null);
     const merged = mergeUniqueItems(selectedItems, [example]);
     onSelectedItemsChange(merged);
   };
 
   const handleRemoveChip = (itemToRemove: string) => {
+    if (isBusy) return;
     const next = selectedItems.filter(
       (it) => it.toLowerCase() !== itemToRemove.toLowerCase()
     );
@@ -705,10 +813,12 @@ export function CheckerView({
   };
 
   const handleClearAll = () => {
+    if (isBusy) return;
     onSelectedItemsChange([]);
     onQueryTextChange('');
     onResultChange(null);
     setError(null);
+    setLastFailedAction(null);
   };
 
   const preparePhotoForUpload = async (
@@ -754,13 +864,18 @@ export function CheckerView({
   };
 
   const extractIngredientsFromDataUrl = async (dataUrl: string, mimeType: string) => {
+    if (isBusy) return;
     setError(null);
-    setScanningPhoto(true);
+    setLastFailedAction(null);
+    setLoadingPhase('analyzing_photo');
     setPhotoPreviewUrl(dataUrl);
+    const uploadedIso = new Date().toISOString();
+    setPhotoUploadedAt(uploadedIso);
     try {
       const extracted = await api.extractPhotoItems({
         imageBase64: dataUrl,
         mimeType,
+        profileId,
       });
       const safeItems = Array.isArray(extracted?.items) ? extracted.items : [];
       const safeNote = typeof extracted?.note === 'string' ? extracted.note : '';
@@ -768,32 +883,35 @@ export function CheckerView({
       setPhotoNote(safeNote);
       setMealReviewActive(true);
       setNewIngredientText('');
+      setEatenMealSaved(false);
     } catch (err: unknown) {
-      setPhotoPreviewUrl(null);
+      // Preserve submitted photo and offer "Try again"
       setMealReviewActive(false);
       setError(err instanceof Error ? err.message : 'Could not read that photo.');
+      setLastFailedAction(() => () => void extractIngredientsFromDataUrl(dataUrl, mimeType));
     } finally {
-      setScanningPhoto(false);
+      setLoadingPhase('idle');
     }
   };
 
   const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || isBusy) return;
 
     stopCameraStream();
     try {
       const { dataUrl, mimeType } = await preparePhotoForUpload(file);
       await extractIngredientsFromDataUrl(dataUrl, mimeType);
     } catch (err: unknown) {
-      setPhotoPreviewUrl(null);
       setError(err instanceof Error ? err.message : 'Could not read that photo.');
     }
   };
 
   const handleTakePhotoClick = async () => {
+    if (isBusy) return;
     setError(null);
+    setLastFailedAction(null);
     if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -868,11 +986,15 @@ export function CheckerView({
   const handleResetMealReview = () => {
     stopCameraStream();
     setPhotoPreviewUrl(null);
+    setPhotoUploadedAt(null);
     setPhotoItems([]);
     setPhotoNote('');
     setMealReviewActive(false);
     setNewIngredientText('');
     setError(null);
+    setLastFailedAction(null);
+    setEatenMealSaved(false);
+    setMarkEatenOpen(false);
   };
 
   const mealIngredientNames = useMemo(() => {
@@ -888,41 +1010,54 @@ export function CheckerView({
   }, [photoItems]);
 
   const handleCheckMealIngredients = () => {
+    if (isBusy) return;
     if (mealIngredientNames.length === 0) {
       setError('Add or confirm at least one ingredient before checking.');
       return;
     }
     onSelectedItemsChange(mealIngredientNames);
     onQueryTextChange('');
-    void runAnalysis(mealIngredientNames);
+    void runAnalysis(mealIngredientNames, { fromMealPhoto: true, parseFirst: false });
   };
 
-  // Deduplicate and sort distinct findings by severity descending, formatting concise titles
+  const handleSaveEatenMeal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ingredientsToSave =
+      mealIngredientNames.length > 0 ? mealIngredientNames : result?.checkedItems ?? [];
+    if (ingredientsToSave.length === 0) return;
+    setSavingEatenMeal(true);
+    setError(null);
+    try {
+      const resp = await api.addConfirmedMeal(profileId, {
+        mealLabel: ingredientsToSave.slice(0, 3).join(', '),
+        confirmedIngredients: ingredientsToSave,
+        mealSlot: eatenSlot,
+        eatenDate,
+        eatenTime,
+        uploadedAt: photoUploadedAt,
+        sourceCheckId: lastCheckId,
+        clientToday: getLocalTodayDate(),
+      });
+      onBundleUpdated(resp.bundle);
+      setEatenMealSaved(true);
+      setMarkEatenOpen(false);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not save confirmed meal.');
+    } finally {
+      setSavingEatenMeal(false);
+    }
+  };
+
+  // Show ONLY actionable concerns (avoid, space_apart, keep_steady, conflicting_sources, not_enough_evidence)
+  // grouped cleanly by pair & outcome; suppress safe-pair clutter.
   const distinctFindings = useMemo<PreparedFinding[]>(() => {
     if (!result) return [];
-    const rawFindings = Array.isArray(result.findings) ? result.findings : [];
+    const rawFindings = Array.isArray(result.findings)
+      ? result.findings.filter((f) => f.outcome !== 'no_known_conflict')
+      : [];
 
-    // Gracefully display saved historical checks that only stored summary metadata
-    if (rawFindings.length === 0 && result.summaryHeadline) {
-      const fallbackFinding: InteractionFinding = {
-        id: 'saved_summary_finding',
-        itemA: result.checkedItems.join(', ') || 'Checked item',
-        itemB: 'Your medicines',
-        outcome: result.overallOutcome,
-        headline: result.summaryHeadline,
-        action: result.summaryAction,
-        whenToTakeIt: '',
-        shortReason: result.summaryAction || result.summaryHeadline,
-        certaintyNote: result.evidenceNotice || '',
-        sources: [],
-      };
-      return [
-        {
-          finding: fallbackFinding,
-          leftTitle: result.checkedItems.join(', ') || 'Checked item',
-          rightTitle: 'Your medicines',
-        },
-      ];
+    if (rawFindings.length === 0) {
+      return [];
     }
 
     const sorted = [...rawFindings].sort(
@@ -938,7 +1073,6 @@ export function CheckerView({
       if (!existing) {
         seenKeys.set(dedupeKey, { finding: f, leftTitle: left, rightTitle: right });
       } else {
-        // Merge any unique verified sources without duplicating the finding card
         const mergedSources = [...(existing.finding.sources ?? [])];
         const urls = new Set(mergedSources.map((s) => `${s.url}|${s.excerpt}`));
         for (const s of f.sources ?? []) {
@@ -971,11 +1105,13 @@ export function CheckerView({
 
   const handleViewSavedCheck = (chk: CheckRecord) => {
     setError(null);
+    setLastFailedAction(null);
     setShowMatrix(false);
     setInputMode('quick');
     onSelectedItemsChange(chk.queryItems);
     onQueryTextChange('');
     onResultChange(chk.resultJson);
+    setLastCheckFromPhoto(false);
     setHistoryOpen(false);
   };
 
@@ -984,7 +1120,7 @@ export function CheckerView({
     setInputMode('quick');
     onSelectedItemsChange(chk.queryItems);
     onQueryTextChange('');
-    void runAnalysis(chk.queryItems);
+    void runAnalysis(chk.queryItems, { fromMealPhoto: false, parseFirst: true });
   };
 
   const pairwiseMatrix = Array.isArray(result?.pairwiseMatrix) ? result.pairwiseMatrix : [];
@@ -1004,22 +1140,24 @@ export function CheckerView({
         </button>
       </div>
 
-      <section className="rounded-xl border border-slate-200 bg-white p-6">
-        {/* Two-mode horizontal navigation tabs: Check a meal & Quick check */}
-        <HorizontalTabs<'meal' | 'quick'>
+      <section className="rounded-xl border border-slate-200 bg-white p-6" aria-busy={isBusy}>
+        {/* Horizontal underline tabs: Check a meal · Quick check · Meal ideas */}
+        <HorizontalTabs<'meal' | 'quick' | 'ideas'>
           idPrefix="checker-mode"
           ariaLabel="Interaction check options"
           activeId={inputMode}
           items={[
             { id: 'meal', label: 'Check a meal', icon: Camera },
             { id: 'quick', label: 'Quick check', icon: Search },
+            { id: 'ideas', label: 'Meal ideas', icon: Utensils },
           ]}
           onChange={(nextMode) => {
-            if (nextMode === 'quick') {
+            if (nextMode !== 'meal') {
               stopCameraStream();
             }
             setInputMode(nextMode);
             setError(null);
+            setLastFailedAction(null);
           }}
         />
 
@@ -1040,7 +1178,7 @@ export function CheckerView({
           onChange={handlePhotoSelected}
         />
 
-        {inputMode === 'meal' ? (
+        {inputMode === 'meal' && (
           <div
             id="checker-mode-panel-meal"
             className="mt-5"
@@ -1061,6 +1199,7 @@ export function CheckerView({
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
+                    disabled={isBusy}
                     onClick={handleCaptureCameraFrame}
                     className="inline-flex min-h-[46px] items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#0D5F59] whitespace-nowrap"
                   >
@@ -1077,9 +1216,25 @@ export function CheckerView({
                 </div>
               </div>
             ) : scanningPhoto ? (
-              <div className="flex items-center gap-3 py-4 text-sm text-slate-700">
-                <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[#0F766E]" aria-hidden="true" />
-                <span>Identifying ingredients from your photo…</span>
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-4 py-4 text-sm text-slate-700"
+              >
+                {photoPreviewUrl && (
+                  <img
+                    src={photoPreviewUrl}
+                    alt="Meal photo being analyzed"
+                    className="h-16 w-16 shrink-0 rounded-lg border border-slate-200 object-cover opacity-80"
+                  />
+                )}
+                <div className="flex items-center gap-2.5">
+                  <Loader2
+                    className="h-5 w-5 shrink-0 animate-spin text-[#0F766E]"
+                    aria-hidden="true"
+                  />
+                  <span className="font-medium text-slate-800">Analyzing your photo…</span>
+                </div>
               </div>
             ) : mealReviewActive ? (
               <div className="space-y-5">
@@ -1108,7 +1263,7 @@ export function CheckerView({
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      disabled={loading}
+                      disabled={isBusy}
                       onClick={handleTakePhotoClick}
                       className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                     >
@@ -1117,7 +1272,7 @@ export function CheckerView({
                     </button>
                     <button
                       type="button"
-                      disabled={loading}
+                      disabled={isBusy}
                       onClick={() => uploadInputRef.current?.click()}
                       className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                     >
@@ -1147,6 +1302,7 @@ export function CheckerView({
                             <input
                               type="text"
                               value={item.name}
+                              disabled={isBusy}
                               onChange={(e) =>
                                 handleUpdateMealIngredient(item.id, {
                                   name: e.target.value,
@@ -1161,6 +1317,7 @@ export function CheckerView({
                               <input
                                 type="text"
                                 value={item.strengthOrAmount}
+                                disabled={isBusy}
                                 onChange={(e) =>
                                   handleUpdateMealIngredient(item.id, {
                                     strengthOrAmount: e.target.value,
@@ -1183,6 +1340,7 @@ export function CheckerView({
                         <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
+                            disabled={isBusy}
                             onClick={() =>
                               handleUpdateMealIngredient(item.id, {
                                 confirmed: !item.confirmed,
@@ -1201,6 +1359,7 @@ export function CheckerView({
 
                           <button
                             type="button"
+                            disabled={isBusy}
                             onClick={() => handleRemoveMealIngredient(item.id)}
                             aria-label={`Remove ${item.name || 'ingredient'}`}
                             className="inline-flex min-h-[38px] items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
@@ -1218,6 +1377,7 @@ export function CheckerView({
                 <form onSubmit={handleAddMealIngredient} className="flex flex-col gap-2.5 sm:flex-row">
                   <input
                     type="text"
+                    disabled={isBusy}
                     value={newIngredientText}
                     onChange={(e) => setNewIngredientText(e.target.value)}
                     placeholder="Add a missing ingredient (e.g., spinach, dressing, grapefruit)"
@@ -1226,7 +1386,7 @@ export function CheckerView({
                   />
                   <button
                     type="submit"
-                    disabled={!newIngredientText.trim()}
+                    disabled={isBusy || !newIngredientText.trim()}
                     className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
                   >
                     <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1237,20 +1397,25 @@ export function CheckerView({
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
                   <button
                     type="button"
+                    disabled={isBusy}
                     onClick={handleResetMealReview}
-                    className="text-sm font-medium text-slate-600 hover:text-slate-900"
+                    className="text-sm font-medium text-slate-600 hover:text-slate-900 disabled:opacity-50"
                   >
                     Start over
                   </button>
 
                   <button
                     type="button"
-                    disabled={loading || mealIngredientNames.length === 0}
+                    disabled={isBusy || mealIngredientNames.length === 0}
                     onClick={handleCheckMealIngredients}
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2 text-sm font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60 whitespace-nowrap"
                   >
-                    {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                    <span>{loading ? 'Checking…' : 'Check interactions'}</span>
+                    {checkingInteractions && (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    )}
+                    <span>
+                      {checkingInteractions ? 'Checking interaction sources…' : 'Check interactions'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1260,10 +1425,23 @@ export function CheckerView({
                   Take a photo of your meal or drink to identify ingredients and review them before checking against your medicines.
                 </p>
 
+                {photoPreviewUrl && error && (
+                  <div className="flex items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <img
+                      src={photoPreviewUrl}
+                      alt="Submitted meal photo"
+                      className="h-14 w-14 rounded-md border border-slate-200 object-cover"
+                    />
+                    <p className="text-xs text-slate-600">
+                      Your photo is still ready—click Try again below or pick a different picture.
+                    </p>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    disabled={loading || scanningPhoto}
+                    disabled={isBusy}
                     onClick={handleTakePhotoClick}
                     className="inline-flex min-h-[48px] items-center justify-center gap-2.5 rounded-lg bg-[#0F766E] px-6 py-3 text-base font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60 whitespace-nowrap"
                   >
@@ -1273,7 +1451,7 @@ export function CheckerView({
 
                   <button
                     type="button"
-                    disabled={loading || scanningPhoto}
+                    disabled={isBusy}
                     onClick={() => uploadInputRef.current?.click()}
                     className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
                   >
@@ -1284,7 +1462,9 @@ export function CheckerView({
               </div>
             )}
           </div>
-        ) : (
+        )}
+
+        {inputMode === 'quick' && (
           <div
             id="checker-mode-panel-quick"
             className="mt-5"
@@ -1325,21 +1505,30 @@ export function CheckerView({
                   <input
                     id="checker-input"
                     type="text"
+                    disabled={isBusy}
                     value={queryText}
                     onChange={(e) => handleInputChange(e.target.value)}
                     placeholder="For example: grapefruit juice, Advil, Caesar salad"
-                    className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white pl-10 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white pl-10 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none disabled:bg-slate-50"
                   />
                 </div>
 
                 <div className="flex items-center gap-2.5">
                   <button
                     type="submit"
-                    disabled={loading || scanningPhoto}
+                    disabled={isBusy}
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2 text-sm font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60 whitespace-nowrap"
                   >
-                    {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                    <span>{loading ? 'Checking…' : 'Check interactions'}</span>
+                    {checkingInteractions && (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    )}
+                    <span>
+                      {loadingPhase === 'identifying_items'
+                        ? 'Identifying items…'
+                        : loadingPhase === 'checking_sources'
+                        ? 'Checking interaction sources…'
+                        : 'Check interactions'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1357,9 +1546,10 @@ export function CheckerView({
                       <span>{item}</span>
                       <button
                         type="button"
+                        disabled={isBusy}
                         onClick={() => handleRemoveChip(item)}
                         aria-label={`Remove ${item}`}
-                        className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[#0F766E] hover:bg-[#0F766E]/15"
+                        className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[#0F766E] hover:bg-[#0F766E]/15 disabled:opacity-50"
                       >
                         <X className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -1369,8 +1559,9 @@ export function CheckerView({
                 <div>
                   <button
                     type="button"
+                    disabled={isBusy}
                     onClick={handleClearAll}
-                    className="text-xs font-medium text-[#0F766E] hover:underline"
+                    className="text-xs font-medium text-[#0F766E] hover:underline disabled:opacity-50"
                   >
                     Clear all
                   </button>
@@ -1384,8 +1575,9 @@ export function CheckerView({
                 <button
                   key={ex}
                   type="button"
+                  disabled={isBusy}
                   onClick={() => handleExampleClick(ex)}
-                  className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200 hover:text-slate-900"
+                  className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200 hover:text-slate-900 disabled:opacity-50"
                 >
                   {ex}
                 </button>
@@ -1394,41 +1586,134 @@ export function CheckerView({
           </div>
         )}
 
+        {inputMode === 'ideas' && (
+          <div
+            id="checker-mode-panel-ideas"
+            role="tabpanel"
+            aria-labelledby="checker-mode-tab-ideas"
+          >
+            <MealIdeasPanel
+              profileId={profileId}
+              allergies={allergies}
+              dietaryPreferences={dietaryPreferences}
+              groceryReceipts={groceryReceipts}
+              availableGroceries={availableGroceries}
+              onBundleUpdated={onBundleUpdated}
+            />
+          </div>
+        )}
+
+        {/* Accessible truthful status announcement bar (no fake percentages) */}
+        {checkingInteractions && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-4 flex items-center gap-2.5 rounded-lg border border-teal-200 bg-[#0F766E]/[0.05] px-4 py-3 text-sm font-medium text-[#0F766E]"
+          >
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+            <span>{statusAnnouncement}</span>
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
-            className="mt-4 rounded-lg border border-red-200 bg-[#FEF2F2] px-4 py-3 text-sm text-slate-900"
+            className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-[#FEF2F2] px-4 py-3 text-sm text-slate-900"
           >
-            {error}
+            <span>{error}</span>
+            {lastFailedAction && (
+              <button
+                type="button"
+                onClick={() => lastFailedAction()}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Try again</span>
+              </button>
+            )}
           </div>
         )}
       </section>
 
-      {loading && (
-        <div className="space-y-4">
-          <div className="h-36 animate-pulse rounded-xl border border-slate-200 bg-white p-6" />
-          <div className="h-36 animate-pulse rounded-xl border border-slate-200 bg-white p-6" />
+      {/* Pending skeleton when no previous result exists yet */}
+      {checkingInteractions && !result && inputMode !== 'ideas' && (
+        <div className="space-y-4" aria-hidden="true">
+          <div className="h-32 animate-pulse rounded-xl border border-slate-200 bg-white p-6" />
+          <div className="h-32 animate-pulse rounded-xl border border-slate-200 bg-white p-6" />
         </div>
       )}
 
-      {/* Unified single results section (no redundant summary banner) */}
-      {!loading && result && (
-        <section className="space-y-4" aria-live="polite">
+      {/* Results section (visually distinguishes previous results from pending updates) */}
+      {result && inputMode !== 'ideas' && (
+        <section
+          className={`space-y-4 transition-opacity ${
+            checkingInteractions ? 'opacity-50 pointer-events-none' : 'opacity-100'
+          }`}
+          aria-live="polite"
+        >
+          {checkingInteractions && (
+            <p className="text-xs font-medium text-slate-500">
+              Showing previous results while updating…
+            </p>
+          )}
+
+          {/* Compact summary of items checked + unrecognized/incomplete notice */}
+          <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 space-y-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <p className="text-xs text-slate-600">
+                <span className="font-semibold text-slate-800">Items checked:</span>{' '}
+                {result.checkedItems.join(', ')}
+                {result.cacheHit ? ' · Reused unchanged check' : ''}
+              </p>
+            </div>
+
+            {result.unrecognizedItems && result.unrecognizedItems.length > 0 && (
+              <p className="text-xs text-amber-800">
+                <span className="font-semibold">Limited or unrecognized items:</span>{' '}
+                {result.unrecognizedItems.join(', ')}
+                {result.incompleteChecks && result.incompleteChecks.length > 0
+                  ? ` — ${result.incompleteChecks[0]}`
+                  : ''}
+              </p>
+            )}
+
+            {result.profileContextNotes && result.profileContextNotes.length > 0 && (
+              <div className="border-t border-slate-100 pt-2 text-xs text-slate-700 space-y-1">
+                <span className="font-semibold text-[#0F766E]">Based on your profile: </span>
+                <span>{result.profileContextNotes.join(' ')}</span>
+              </div>
+            )}
+
+            {result.clarificationQuestion && (
+              <p className="text-xs text-slate-600 italic">{result.clarificationQuestion}</p>
+            )}
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="flex items-center gap-2 text-lg font-semibold text-slate-900">
-                {distinctFindings.length > 0 && (
-                  <AlertTriangle
-                    className={`h-5 w-5 shrink-0 ${
-                      (
-                        OUTCOME_STYLE[distinctFindings[0].finding.outcome] ??
-                        OUTCOME_STYLE.not_enough_evidence
-                      ).textClass
-                    }`}
-                    aria-hidden="true"
-                  />
+                {distinctFindings.length > 0 ? (
+                  <>
+                    <AlertTriangle
+                      className={`h-5 w-5 shrink-0 ${
+                        (
+                          OUTCOME_STYLE[distinctFindings[0].finding.outcome] ??
+                          OUTCOME_STYLE.not_enough_evidence
+                        ).textClass
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{formatFindingCountTitle(distinctFindings.length)}</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2
+                      className="h-5 w-5 shrink-0 text-[#16A34A]"
+                      aria-hidden="true"
+                    />
+                    <span>Check complete</span>
+                  </>
                 )}
-                <span>{formatFindingCountTitle(distinctFindings.length)}</span>
               </h2>
             </div>
 
@@ -1491,12 +1776,133 @@ export function CheckerView({
             </div>
           )}
 
-          {/* Distinct finding cards prioritized with serious warnings first */}
-          <div className="space-y-4">
-            {distinctFindings.map((item) => (
-              <FindingCard key={item.finding.id} item={item} />
-            ))}
-          </div>
+          {/* Actionable finding cards OR clear-state message */}
+          {distinctFindings.length === 0 ? (
+            <div className="rounded-xl border border-emerald-200 border-l-4 border-l-[#16A34A] bg-white p-6">
+              <div className="flex items-start gap-3">
+                <CheckCircle2
+                  className="mt-0.5 h-5 w-5 shrink-0 text-[#16A34A]"
+                  aria-hidden="true"
+                />
+                <div>
+                  <p className="text-base font-semibold text-slate-900">
+                    {CLEAR_NO_CONCERNS_MESSAGE}
+                  </p>
+                  <p className="mt-1 text-sm text-slate-600 prose-measure">
+                    {result.evidenceNotice}
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {distinctFindings.map((item) => (
+                <FindingCard key={item.finding.id} item={item} />
+              ))}
+            </div>
+          )}
+
+          {/* Optional explicit "Mark as eaten" action ONLY after reviewing a meal photo */}
+          {lastCheckFromPhoto && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5">
+              {eatenMealSaved ? (
+                <div role="status" className="flex items-center gap-2 text-sm font-medium text-[#15803D]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    Saved to your confirmed meals ({eatenDate} at {formatTime12h(eatenTime)}).
+                  </span>
+                </div>
+              ) : !markEatenOpen ? (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-900">Did you eat this meal?</p>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      Checking a meal does not log it as eaten. Record when you actually ate it to help MedClarity learn your usual routine.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nowTime = getLocalTimeHHMM();
+                      setEatenDate(getLocalTodayDate());
+                      setEatenTime(nowTime);
+                      setEatenSlot(inferSlot(nowTime));
+                      setMarkEatenOpen(true);
+                    }}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#0F766E] bg-white px-4 py-2 text-xs font-semibold text-[#0F766E] hover:bg-[#0F766E]/5 whitespace-nowrap"
+                  >
+                    <Utensils className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Mark as eaten</span>
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleSaveEatenMeal} className="space-y-4">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-900">Record when you ate this meal</p>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      Ingredients: {(mealIngredientNames.length > 0 ? mealIngredientNames : result.checkedItems).join(', ')}
+                    </p>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <label className="text-xs font-medium text-slate-700">
+                      Date eaten
+                      <input
+                        type="date"
+                        required
+                        max={getLocalTodayDate()}
+                        value={eatenDate}
+                        onChange={(e) => setEatenDate(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono-tabular"
+                      />
+                    </label>
+                    <label className="text-xs font-medium text-slate-700">
+                      Time eaten
+                      <input
+                        type="time"
+                        required
+                        value={eatenTime}
+                        onChange={(e) => {
+                          setEatenTime(e.target.value);
+                          setEatenSlot(inferSlot(e.target.value));
+                        }}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono-tabular"
+                      />
+                    </label>
+                    <label className="text-xs font-medium text-slate-700">
+                      Meal
+                      <select
+                        value={eatenSlot}
+                        onChange={(e) => setEatenSlot(e.target.value as MealSlot)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                      >
+                        <option value="breakfast">Breakfast</option>
+                        <option value="lunch">Lunch</option>
+                        <option value="dinner">Dinner</option>
+                        <option value="snack">Snack</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setMarkEatenOpen(false)}
+                      className="text-xs font-medium text-slate-600 hover:text-slate-900 px-3 py-2"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingEatenMeal}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60"
+                    >
+                      {savingEatenMeal && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>Save eaten meal</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
         </section>
       )}
 

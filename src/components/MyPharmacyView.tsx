@@ -1,5 +1,6 @@
 import { Calendar, FileText, MessageSquare, Phone } from 'lucide-react';
 import type {
+  AgentFollowUp,
   ConsultationNote,
   PatientProfile,
   PharmacistMessage,
@@ -17,6 +18,7 @@ interface MyPharmacyViewProps {
   notes: ConsultationNote[];
   messages: PharmacistMessage[];
   appointments: PharmacyAppointment[];
+  followUps: AgentFollowUp[];
   activeTab: PharmacySubTab;
   onTabChange: (tab: PharmacySubTab) => void;
   prefillQuestion: {
@@ -33,6 +35,7 @@ export function MyPharmacyView({
   notes,
   messages,
   appointments,
+  followUps,
   activeTab,
   onTabChange,
   prefillQuestion,
@@ -79,6 +82,7 @@ export function MyPharmacyView({
             profile={profile}
             messages={messages}
             appointments={appointments}
+            followUps={followUps}
             prefillQuestion={prefillQuestion}
             onClearPrefill={onClearPrefill}
             onBundleUpdated={onBundleUpdated}

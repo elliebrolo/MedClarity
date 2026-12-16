@@ -23,6 +23,20 @@ import type {
   SymptomOngoing,
   SymptomSeverity,
 } from '../shared/types.ts';
+import { getAiExecutionMode } from './agentConfig.ts';
+import {
+  enqueueAgentEventInTx,
+  initAgentTables,
+  invalidateProfileInteractionCache,
+  listAgentFollowUps,
+  listAvailableGroceries,
+  listConfirmedMeals,
+  listGroceryReceipts,
+  listPatientMemories,
+  migrateProfileRoutineMemories,
+  parseAllergiesJson,
+  parseStringArrayJson,
+} from './agentDb.ts';
 import { buildPharmacySchedule } from './schedule.ts';
 import {
   buildJaneDoe14DayDosePlans,
@@ -251,6 +265,7 @@ export function createDatabase(dbPath?: string): Database.Database {
      WHERE full_text LIKE '%older prescription sticker still mentions taking calcium in the morning%'`
   ).run();
   backfillExplicitTemplateDiagnoses(db);
+  initAgentTables(db);
   return db;
 }
 
@@ -629,6 +644,8 @@ function mapProfileRow(row: Record<string, unknown>): PatientProfile {
     age: row.age === null || row.age === undefined ? null : Number(row.age),
     routineSummary: String(row.routine_summary),
     diagnoses,
+    allergies: parseAllergiesJson(row.allergies_json),
+    dietaryPreferences: parseStringArrayJson(row.dietary_preferences_json),
     conditionSummary: String(row.condition_summary ?? ''),
     isDefaultDemo: Boolean(row.is_default_demo),
     pharmacyName: String(row.pharmacy_name),
@@ -638,6 +655,10 @@ function mapProfileRow(row: Record<string, unknown>): PatientProfile {
     dinnerTime: String(row.dinner_time),
     bedtime: String(row.bedtime),
     habitsNotes: String(row.habits_notes),
+    routineSavedByPatientAt:
+      row.routine_saved_by_patient_at === null || row.routine_saved_by_patient_at === undefined
+        ? null
+        : String(row.routine_saved_by_patient_at),
     remindersEnabled: Boolean(row.reminders_enabled),
     createdAt: String(row.created_at),
     medicationCount:
@@ -801,6 +822,7 @@ export function connectPharmacyProfile(
   });
 
   txn.immediate();
+  migrateProfileRoutineMemories(db, assignedProfileId);
   return getProfileBundle(db, assignedProfileId);
 }
 
@@ -958,6 +980,12 @@ export function getProfileBundle(db: Database.Database, profileId: string): Prof
     notes,
     messages,
     appointments,
+    confirmedMeals: listConfirmedMeals(db, profileId),
+    memories: listPatientMemories(db, profileId),
+    followUps: listAgentFollowUps(db, profileId),
+    groceryReceipts: listGroceryReceipts(db, profileId),
+    availableGroceries: listAvailableGroceries(db, profileId),
+    aiMode: getAiExecutionMode(),
   };
 }
 
@@ -979,18 +1007,70 @@ export function updateProfilePreferences(
     throw new ValidationError('Patient profile not found.', 404);
   }
 
-  db.prepare(
-    `UPDATE profiles
-     SET breakfast_time = ?, lunch_time = ?, dinner_time = ?, bedtime = ?, habits_notes = ?
-     WHERE id = ?`
-  ).run(
-    updates.breakfastTime ?? String(existing.breakfast_time),
-    updates.lunchTime ?? String(existing.lunch_time),
-    updates.dinnerTime ?? String(existing.dinner_time),
-    updates.bedtime ?? String(existing.bedtime),
-    updates.habitsNotes ?? String(existing.habits_notes),
-    profileId
-  );
+  const nowIso = new Date().toISOString();
+  const nextBreakfast = updates.breakfastTime ?? String(existing.breakfast_time);
+  const nextLunch = updates.lunchTime ?? String(existing.lunch_time);
+  const nextDinner = updates.dinnerTime ?? String(existing.dinner_time);
+  const nextBedtime = updates.bedtime ?? String(existing.bedtime);
+  const nextNotes = updates.habitsNotes ?? String(existing.habits_notes);
+
+  const txn = db.transaction(() => {
+    db.prepare(
+      `UPDATE profiles
+       SET breakfast_time = ?, lunch_time = ?, dinner_time = ?, bedtime = ?, habits_notes = ?,
+           routine_saved_by_patient_at = ?
+       WHERE id = ?`
+    ).run(nextBreakfast, nextLunch, nextDinner, nextBedtime, nextNotes, nowIso, profileId);
+
+    const upsertRoutineMem = db.prepare(
+      `INSERT INTO patient_memories (
+        id, profile_id, category, memory_key, summary_text, structured_value_json,
+        source_type, status, confirmation_mode, supporting_records_json, relevant_dates_json,
+        confidence_count, dismissed_count, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'patient_confirmed', 'confirmed', 'explicit_manual', '[]', '[]', 1, 0, ?, ?)
+      ON CONFLICT(profile_id, memory_key) DO UPDATE SET
+        summary_text = excluded.summary_text,
+        structured_value_json = excluded.structured_value_json,
+        source_type = 'patient_confirmed',
+        status = 'confirmed',
+        confirmation_mode = 'explicit_manual',
+        updated_at = excluded.updated_at`
+    );
+
+    const slotUpdates: Array<[string, string, string, string]> = [
+      ['routine:meal_time:breakfast', 'Breakfast', nextBreakfast, 'breakfast'],
+      ['routine:meal_time:lunch', 'Lunch', nextLunch, 'lunch'],
+      ['routine:meal_time:dinner', 'Dinner', nextDinner, 'dinner'],
+      ['routine:meal_time:bedtime', 'Bedtime', nextBedtime, 'bedtime'],
+    ];
+    for (const [mKey, label, val, slot] of slotUpdates) {
+      if (!val) continue;
+      upsertRoutineMem.run(
+        `mem_${crypto.randomUUID().slice(0, 12)}`,
+        profileId,
+        'meal_time',
+        mKey,
+        `${label} around ${val}`,
+        JSON.stringify({ slot, time: val, label }),
+        nowIso,
+        nowIso
+      );
+    }
+
+    if (nextNotes.trim()) {
+      upsertRoutineMem.run(
+        `mem_${crypto.randomUUID().slice(0, 12)}`,
+        profileId,
+        'preference',
+        'routine:habits_notes',
+        nextNotes.trim(),
+        JSON.stringify({ note: nextNotes.trim(), label: 'Daily foods & drinks' }),
+        nowIso,
+        nowIso
+      );
+    }
+  });
+  txn();
 
   const refreshed = db
     .prepare(
@@ -1064,23 +1144,40 @@ export function addMedication(
     .map((t) => t.trim())
     .filter((t) => /^\d{2}:\d{2}$/.test(t));
 
-  db.prepare(
-    `INSERT INTO medications (
-      id, profile_id, name, generic_name, strength, directions, recorded_purpose,
-      scheduled_times_json, timing_notes, provenance, reminder_enabled, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'patient_entered', 0, ?)`
-  ).run(
-    medId,
-    profileId,
-    cleanName,
-    (input.genericName?.trim() || cleanName).toLowerCase(),
-    input.strength?.trim() ?? '',
-    input.directions?.trim() ?? '',
-    input.recordedPurpose?.trim() ?? '',
-    JSON.stringify(times),
-    input.timingNotes?.trim() ?? '',
-    nowIso
-  );
+  const txn = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO medications (
+        id, profile_id, name, generic_name, strength, directions, recorded_purpose,
+        scheduled_times_json, timing_notes, provenance, reminder_enabled, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'patient_entered', 0, ?)`
+    ).run(
+      medId,
+      profileId,
+      cleanName,
+      (input.genericName?.trim() || cleanName).toLowerCase(),
+      input.strength?.trim() ?? '',
+      input.directions?.trim() ?? '',
+      input.recordedPurpose?.trim() ?? '',
+      JSON.stringify(times),
+      input.timingNotes?.trim() ?? '',
+      nowIso
+    );
+    invalidateProfileInteractionCache(db, profileId);
+    const fp = crypto
+      .createHash('sha256')
+      .update(`${profileId}|medicine_added|${medId}|${cleanName}|${times.join(',')}`)
+      .digest('hex')
+      .slice(0, 24);
+    enqueueAgentEventInTx(db, {
+      profileId,
+      eventType: 'medicine_changed',
+      sourceTable: 'medications',
+      sourceRecordId: medId,
+      eventFingerprint: fp,
+      payload: { action: 'added', medicationName: cleanName },
+    });
+  });
+  txn();
 
   const row = db.prepare(`SELECT * FROM medications WHERE id = ?`).get(medId) as Record<
     string,
@@ -1133,29 +1230,48 @@ export function updateMedication(
       ? input.scheduledTimes.map((t) => t.trim()).filter((t) => /^\d{2}:\d{2}$/.test(t))
       : current.scheduledTimes;
 
-  db.prepare(
-    `UPDATE medications
-     SET name = ?, strength = ?, directions = ?, recorded_purpose = ?, scheduled_times_json = ?, timing_notes = ?, reminder_enabled = ?
-     WHERE id = ? AND profile_id = ?`
-  ).run(
-    nextName,
-    input.strength !== undefined ? input.strength.trim() : current.strength,
-    input.directions !== undefined ? input.directions.trim() : current.directions,
-    input.recordedPurpose !== undefined
-      ? input.recordedPurpose.trim()
-      : current.recordedPurpose,
-    JSON.stringify(nextTimes),
-    input.timingNotes !== undefined ? input.timingNotes.trim() : current.timingNotes,
-    input.reminderEnabled !== undefined
-      ? input.reminderEnabled
+  const txn = db.transaction(() => {
+    db.prepare(
+      `UPDATE medications
+       SET name = ?, strength = ?, directions = ?, recorded_purpose = ?, scheduled_times_json = ?, timing_notes = ?, reminder_enabled = ?
+       WHERE id = ? AND profile_id = ?`
+    ).run(
+      nextName,
+      input.strength !== undefined ? input.strength.trim() : current.strength,
+      input.directions !== undefined ? input.directions.trim() : current.directions,
+      input.recordedPurpose !== undefined
+        ? input.recordedPurpose.trim()
+        : current.recordedPurpose,
+      JSON.stringify(nextTimes),
+      input.timingNotes !== undefined ? input.timingNotes.trim() : current.timingNotes,
+      input.reminderEnabled !== undefined
+        ? input.reminderEnabled
+          ? 1
+          : 0
+        : current.reminderEnabled
         ? 1
-        : 0
-      : current.reminderEnabled
-      ? 1
-      : 0,
-    medId,
-    profileId
-  );
+        : 0,
+      medId,
+      profileId
+    );
+    if (modifiesDetails) {
+      invalidateProfileInteractionCache(db, profileId);
+      const fp = crypto
+        .createHash('sha256')
+        .update(`${profileId}|medicine_updated|${medId}|${nextName}|${nextTimes.join(',')}`)
+        .digest('hex')
+        .slice(0, 24);
+      enqueueAgentEventInTx(db, {
+        profileId,
+        eventType: 'medicine_changed',
+        sourceTable: 'medications',
+        sourceRecordId: medId,
+        eventFingerprint: fp,
+        payload: { action: 'updated', medicationName: nextName },
+      });
+    }
+  });
+  txn();
 
   const updated = db.prepare(`SELECT * FROM medications WHERE id = ?`).get(medId) as Record<
     string,
@@ -1198,6 +1314,20 @@ export function deleteMedication(
     if (info.changes === 0) {
       throw new ValidationError('Medicine not found.', 404);
     }
+    invalidateProfileInteractionCache(db, profileId);
+    const fp = crypto
+      .createHash('sha256')
+      .update(`${profileId}|medicine_deleted|${medId}`)
+      .digest('hex')
+      .slice(0, 24);
+    enqueueAgentEventInTx(db, {
+      profileId,
+      eventType: 'medicine_changed',
+      sourceTable: 'medications',
+      sourceRecordId: medId,
+      eventFingerprint: fp,
+      payload: { action: 'deleted', medicationId: medId },
+    });
   });
   txn.immediate();
 }
@@ -1397,47 +1527,74 @@ export function upsertDoseLog(
         : input.takenAt
       : null;
 
-  const existing = db
-    .prepare(
-      `SELECT id FROM dose_logs
-       WHERE profile_id = ? AND medication_id = ? AND scheduled_date = ? AND scheduled_time = ?`
-    )
-    .get(profileId, input.medicationId, input.scheduledDate, input.scheduledTime) as
-    | { id: string }
-    | undefined;
+  let doseId = '';
+  const txn = db.transaction(() => {
+    const existing = db
+      .prepare(
+        `SELECT id FROM dose_logs
+         WHERE profile_id = ? AND medication_id = ? AND scheduled_date = ? AND scheduled_time = ?`
+      )
+      .get(profileId, input.medicationId, input.scheduledDate, input.scheduledTime) as
+      | { id: string }
+      | undefined;
 
-  if (existing) {
-    db.prepare(
-      `UPDATE dose_logs
-       SET status = ?, source = 'manual', taken_at = ?, reason = ?, note = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      input.status,
-      normalizedTakenAt,
-      input.reason?.trim() ?? '',
-      input.note?.trim() ?? '',
-      nowIso,
-      existing.id
-    );
-  } else {
-    db.prepare(
-      `INSERT INTO dose_logs (
-        id, profile_id, medication_id, scheduled_date, scheduled_time,
-        status, source, taken_at, reason, note, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?)`
-    ).run(
-      `dose_${crypto.randomUUID().slice(0, 12)}`,
-      profileId,
-      input.medicationId,
-      input.scheduledDate,
-      input.scheduledTime,
-      input.status,
-      normalizedTakenAt,
-      input.reason?.trim() ?? '',
-      input.note?.trim() ?? '',
-      nowIso
-    );
-  }
+    if (existing) {
+      doseId = existing.id;
+      db.prepare(
+        `UPDATE dose_logs
+         SET status = ?, source = 'manual', taken_at = ?, reason = ?, note = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        input.status,
+        normalizedTakenAt,
+        input.reason?.trim() ?? '',
+        input.note?.trim() ?? '',
+        nowIso,
+        existing.id
+      );
+    } else {
+      doseId = `dose_${crypto.randomUUID().slice(0, 12)}`;
+      db.prepare(
+        `INSERT INTO dose_logs (
+          id, profile_id, medication_id, scheduled_date, scheduled_time,
+          status, source, taken_at, reason, note, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?)`
+      ).run(
+        doseId,
+        profileId,
+        input.medicationId,
+        input.scheduledDate,
+        input.scheduledTime,
+        input.status,
+        normalizedTakenAt,
+        input.reason?.trim() ?? '',
+        input.note?.trim() ?? '',
+        nowIso
+      );
+    }
+
+    if (input.status === 'missed' || input.status === 'taken_late') {
+      const fp = crypto
+        .createHash('sha256')
+        .update(`${profileId}|dose_recorded|${input.medicationId}|${input.scheduledDate}|${input.scheduledTime}|${input.status}`)
+        .digest('hex')
+        .slice(0, 24);
+      enqueueAgentEventInTx(db, {
+        profileId,
+        eventType: 'dose_recorded',
+        sourceTable: 'dose_logs',
+        sourceRecordId: doseId,
+        eventFingerprint: fp,
+        payload: {
+          medicationId: input.medicationId,
+          scheduledDate: input.scheduledDate,
+          scheduledTime: input.scheduledTime,
+          status: input.status,
+        },
+      });
+    }
+  });
+  txn();
 
   const row = db
     .prepare(
@@ -1491,21 +1648,43 @@ export function addSymptom(
   const id = `sym_${crypto.randomUUID().slice(0, 12)}`;
   const nowIso = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO symptoms (
-      id, profile_id, log_date, description, onset_time, severity, daily_impact, ongoing, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    profileId,
-    input.logDate,
-    cleanDesc,
-    input.onsetTime.trim() || 'Not sure',
-    input.severity,
-    input.dailyImpact,
-    input.ongoing,
-    nowIso
-  );
+  const txn = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO symptoms (
+        id, profile_id, log_date, description, onset_time, severity, daily_impact, ongoing, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      profileId,
+      input.logDate,
+      cleanDesc,
+      input.onsetTime.trim() || 'Not sure',
+      input.severity,
+      input.dailyImpact,
+      input.ongoing,
+      nowIso
+    );
+
+    const fp = crypto
+      .createHash('sha256')
+      .update(`${profileId}|symptom_added|${id}|${input.logDate}|${cleanDesc}`)
+      .digest('hex')
+      .slice(0, 24);
+    enqueueAgentEventInTx(db, {
+      profileId,
+      eventType: 'symptom_added',
+      sourceTable: 'symptoms',
+      sourceRecordId: id,
+      eventFingerprint: fp,
+      payload: {
+        logDate: input.logDate,
+        description: cleanDesc,
+        severity: input.severity,
+        ongoing: input.ongoing,
+      },
+    });
+  });
+  txn();
 
   return {
     id,
@@ -1558,11 +1737,31 @@ export function addDiaryNote(
   const nowIso = new Date().toISOString();
   const loggedTime = (input.loggedTime ?? '').trim();
 
-  db.prepare(
-    `INSERT INTO diary_notes (
-      id, profile_id, log_date, content, logged_time, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(id, profileId, input.logDate, cleanContent, loggedTime, nowIso);
+  const txn = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO diary_notes (
+        id, profile_id, log_date, content, logged_time, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(id, profileId, input.logDate, cleanContent, loggedTime, nowIso);
+
+    const fp = crypto
+      .createHash('sha256')
+      .update(`${profileId}|diary_added|${id}|${input.logDate}|${cleanContent}`)
+      .digest('hex')
+      .slice(0, 24);
+    enqueueAgentEventInTx(db, {
+      profileId,
+      eventType: 'diary_added',
+      sourceTable: 'diary_notes',
+      sourceRecordId: id,
+      eventFingerprint: fp,
+      payload: {
+        logDate: input.logDate,
+        content: cleanContent,
+      },
+    });
+  });
+  txn();
 
   return {
     id,

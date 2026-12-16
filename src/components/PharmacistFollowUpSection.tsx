@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type {
+  AgentFollowUp,
   PatientProfile,
   PharmacistMessage,
   PharmacyAppointment,
@@ -25,6 +26,7 @@ interface PharmacistFollowUpSectionProps {
   profile: PatientProfile;
   messages: PharmacistMessage[];
   appointments: PharmacyAppointment[];
+  followUps?: AgentFollowUp[];
   prefillQuestion: {
     subject: string;
     body: string;
@@ -43,6 +45,7 @@ export function PharmacistFollowUpSection({
   profile,
   messages,
   appointments,
+  followUps = [],
   prefillQuestion,
   onClearPrefill,
   onBundleUpdated,
@@ -85,6 +88,65 @@ export function PharmacistFollowUpSection({
   const [callSpeaker, setCallSpeaker] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
+
+  // Unsent pharmacist draft state (never sent without explicit patient click)
+  const pendingDrafts = followUps.filter(
+    (f) => f.status === 'pending' && f.surface === 'pharmacy_draft'
+  );
+  const [draftEdits, setDraftEdits] = useState<Record<string, { subject: string; body: string }>>(
+    {}
+  );
+  const [draftBusyId, setDraftBusyId] = useState<string | null>(null);
+
+  const getDraftValues = (draft: AgentFollowUp) => {
+    const edited = draftEdits[draft.id];
+    if (edited) return edited;
+    const payloadSubject =
+      typeof draft.payload?.subject === 'string' && draft.payload.subject.trim()
+        ? draft.payload.subject.trim()
+        : draft.title;
+    const payloadBody =
+      typeof draft.payload?.body === 'string' && draft.payload.body.trim()
+        ? draft.payload.body.trim()
+        : draft.body;
+    return { subject: payloadSubject, body: payloadBody };
+  };
+
+  const handleSendDraft = async (draft: AgentFollowUp) => {
+    const values = getDraftValues(draft);
+    if (!values.body.trim()) {
+      setError('Please write a message before sending this draft.');
+      return;
+    }
+    setDraftBusyId(draft.id);
+    setError(null);
+    setSentConfirmation(null);
+    try {
+      const resp = await api.sendDraftFollowUp(profile.id, draft.id, {
+        subject: values.subject.trim() || 'Medication question',
+        body: values.body.trim(),
+      });
+      onBundleUpdated(resp.bundle);
+      setSentConfirmation('Draft sent to your pharmacist.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not send pharmacist draft.');
+    } finally {
+      setDraftBusyId(null);
+    }
+  };
+
+  const handleDiscardDraft = async (draft: AgentFollowUp) => {
+    setDraftBusyId(draft.id);
+    setError(null);
+    try {
+      const resp = await api.resolveFollowUp(profile.id, draft.id, { action: 'dismiss' });
+      onBundleUpdated(resp.bundle);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not discard draft.');
+    } finally {
+      setDraftBusyId(null);
+    }
+  };
 
   useEffect(() => {
     if (!callModalOpen) return;
@@ -249,6 +311,82 @@ export function PharmacistFollowUpSection({
               This is not a live chat.
             </p>
           </div>
+
+          {pendingDrafts.length > 0 && (
+            <div className="space-y-4">
+              {pendingDrafts.map((draft) => {
+                const values = getDraftValues(draft);
+                const busy = draftBusyId === draft.id;
+                return (
+                  <div
+                    key={draft.id}
+                    className="rounded-xl border border-teal-200 bg-[#0F766E]/[0.04] p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center rounded-md bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900">
+                        Draft — not sent
+                      </span>
+                      <span className="text-xs text-slate-600">
+                        Review and edit before sending
+                      </span>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <label className="block">
+                        <span className="text-xs font-medium text-slate-700">Topic</span>
+                        <input
+                          type="text"
+                          value={values.subject}
+                          onChange={(e) =>
+                            setDraftEdits((prev) => ({
+                              ...prev,
+                              [draft.id]: { ...values, subject: e.target.value },
+                            }))
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                        />
+                      </label>
+
+                      <label className="block">
+                        <span className="text-xs font-medium text-slate-700">Draft message</span>
+                        <textarea
+                          rows={3}
+                          value={values.body}
+                          onChange={(e) =>
+                            setDraftEdits((prev) => ({
+                              ...prev,
+                              [draft.id]: { ...values, body: e.target.value },
+                            }))
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleDiscardDraft(draft)}
+                        className="inline-flex min-h-[38px] items-center rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                      >
+                        Discard draft
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleSendDraft(draft)}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60"
+                      >
+                        {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                        <span>Send to pharmacist</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {sentConfirmation && (
             <div

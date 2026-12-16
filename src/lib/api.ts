@@ -1,11 +1,25 @@
 import type {
+  AgentFollowUp,
+  AiExecutionMode,
+  AllergyProvenance,
+  AllergySeverity,
+  AvailableGroceryItem,
   CheckRecord,
+  ConfirmedMeal,
   DiaryNote,
   DiarySummaryResponse,
   DoseLog,
   DoseStatus,
+  GroceryAvailabilityStatus,
+  GroceryReceipt,
   InteractionAnalysisResult,
+  LlmUsageSummaryRow,
+  MealIdeasResponse,
+  MealSlot,
   Medication,
+  MemoryCategory,
+  PatientAllergy,
+  PatientMemory,
   PatientProfile,
   PharmacistMessage,
   PharmacyAppointment,
@@ -49,6 +63,23 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAiMode() {
+    return requestJson<{ aiMode: AiExecutionMode }>('/api/settings/ai-mode');
+  },
+
+  setAiMode(aiMode: AiExecutionMode) {
+    return requestJson<{ aiMode: AiExecutionMode }>('/api/settings/ai-mode', {
+      method: 'PATCH',
+      body: JSON.stringify({ aiMode }),
+    });
+  },
+
+  getUsageSummary() {
+    return requestJson<{ aiMode: AiExecutionMode; workflows: LlmUsageSummaryRow[] }>(
+      '/api/agent/usage-summary'
+    );
+  },
+
   listProfiles() {
     return requestJson<{ profiles: PatientProfile[]; remainingTemplates: number }>(
       '/api/profiles'
@@ -76,9 +107,144 @@ export const api = {
       habitsNotes?: string;
     }
   ) {
-    return requestJson<{ profile: PatientProfile }>(
+    return requestJson<{ profile: PatientProfile; bundle?: ProfileBundle }>(
       `/api/profiles/${encodeURIComponent(profileId)}/preferences`,
       { method: 'PATCH', body: JSON.stringify(payload) }
+    );
+  },
+
+  updateDietaryPreferences(profileId: string, preferences: string[]) {
+    return requestJson<{ dietaryPreferences: string[]; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/dietary-preferences`,
+      { method: 'PUT', body: JSON.stringify({ preferences }) }
+    );
+  },
+
+  // --- Structured Allergies ---
+  addAllergy(
+    profileId: string,
+    payload: {
+      substance: string;
+      reaction?: string;
+      severity?: AllergySeverity;
+      provenance?: AllergyProvenance;
+    }
+  ) {
+    return requestJson<{ allergy: PatientAllergy; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/allergies`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+
+  updateAllergy(
+    profileId: string,
+    allergyId: string,
+    payload: {
+      substance?: string;
+      reaction?: string;
+      severity?: AllergySeverity;
+    }
+  ) {
+    return requestJson<{ allergy: PatientAllergy; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/allergies/${encodeURIComponent(allergyId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    );
+  },
+
+  deleteAllergy(profileId: string, allergyId: string) {
+    return requestJson<{ bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/allergies/${encodeURIComponent(allergyId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  // --- Confirmed Meals (Explicit actual consumption) ---
+  addConfirmedMeal(
+    profileId: string,
+    payload: {
+      mealLabel?: string;
+      confirmedIngredients: string[];
+      mealSlot?: MealSlot;
+      eatenDate: string;
+      eatenTime: string;
+      uploadedAt?: string | null;
+      sourceCheckId?: string | null;
+      sourceRecipeId?: string | null;
+      notes?: string;
+      clientToday?: string;
+    }
+  ) {
+    return requestJson<{ meal: ConfirmedMeal; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/confirmed-meals`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+
+  deleteConfirmedMeal(profileId: string, mealId: string) {
+    return requestJson<{ bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/confirmed-meals/${encodeURIComponent(mealId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  // --- Traceable Patient Memories ---
+  addManualMemory(
+    profileId: string,
+    payload: { summaryText: string; category?: MemoryCategory; time?: string }
+  ) {
+    return requestJson<{ memory: PatientMemory; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/memories`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+
+  updateMemory(
+    profileId: string,
+    memoryId: string,
+    payload: {
+      action: 'confirm' | 'dismiss';
+      summaryText?: string;
+      time?: string;
+      note?: string;
+    }
+  ) {
+    return requestJson<{ memory: PatientMemory; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/memories/${encodeURIComponent(memoryId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    );
+  },
+
+  deleteMemory(profileId: string, memoryId: string) {
+    return requestJson<{ bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/memories/${encodeURIComponent(memoryId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  // --- Agent Follow-Ups & Unsent Pharmacist Drafts ---
+  resolveFollowUp(
+    profileId: string,
+    followUpId: string,
+    payload: { action: 'confirm' | 'dismiss'; editedTime?: string; editedSummary?: string }
+  ) {
+    return requestJson<{ followUp: AgentFollowUp; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/follow-ups/${encodeURIComponent(
+        followUpId
+      )}/resolve`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+
+  sendDraftFollowUp(
+    profileId: string,
+    followUpId: string,
+    payload: { subject: string; body: string }
+  ) {
+    return requestJson<{ message: PharmacistMessage; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/follow-ups/${encodeURIComponent(
+        followUpId
+      )}/send-draft`,
+      { method: 'POST', body: JSON.stringify(payload) }
     );
   },
 
@@ -250,9 +416,22 @@ export const api = {
     });
   },
 
+  parseQuickCheck(rawInput: string | string[]) {
+    return requestJson<{
+      items: string[];
+      unrecognizedItems: string[];
+      incompleteNotes: string[];
+    }>('/api/interactions/parse', {
+      method: 'POST',
+      body: JSON.stringify({ rawInput }),
+    });
+  },
+
   analyzeInteractions(payload: {
     profileId: string;
     queryItems: string[];
+    unrecognizedItems?: string[];
+    incompleteChecks?: string[];
     checkDate: string;
   }) {
     return requestJson<{
@@ -265,11 +444,62 @@ export const api = {
     });
   },
 
-  extractPhotoItems(payload: { imageBase64: string; mimeType: string }) {
-    return requestJson<{ items: PhotoExtractedItem[]; note: string }>('/api/scan/extract', {
+  extractPhotoItems(payload: { imageBase64: string; mimeType: string; profileId?: string }) {
+    return requestJson<{
+      items: PhotoExtractedItem[];
+      note: string;
+      cacheHit?: boolean;
+    }>('/api/scan/extract', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  // --- Grocery Receipts & Meal Ideas ---
+  extractGroceryReceipts(
+    profileId: string,
+    payload: {
+      receipts: Array<{ imageBase64: string; mimeType: string; receiptLabel?: string }>;
+      receiptDate?: string;
+    }
+  ) {
+    return requestJson<{
+      receipts: Array<{ receipt: GroceryReceipt; note: string; cacheHit: boolean }>;
+      bundle: ProfileBundle;
+    }>(`/api/profiles/${encodeURIComponent(profileId)}/grocery-receipts/extract`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  confirmAvailableGroceries(
+    profileId: string,
+    items: Array<{ displayName: string; sourceReceiptItemIds?: string[] }>
+  ) {
+    return requestJson<{ availableGroceries: AvailableGroceryItem[]; bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/available-groceries/confirm`,
+      { method: 'POST', body: JSON.stringify({ items }) }
+    );
+  },
+
+  updateAvailableGrocery(
+    profileId: string,
+    groceryId: string,
+    payload: { displayName?: string; status?: GroceryAvailabilityStatus }
+  ) {
+    return requestJson<{ bundle: ProfileBundle }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/available-groceries/${encodeURIComponent(
+        groceryId
+      )}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    );
+  },
+
+  generateMealIdeas(profileId: string, mealType: MealSlot | 'any' = 'any') {
+    return requestJson<MealIdeasResponse>(
+      `/api/profiles/${encodeURIComponent(profileId)}/meal-ideas`,
+      { method: 'POST', body: JSON.stringify({ mealType }) }
+    );
   },
 
   sendPharmacistMessage(

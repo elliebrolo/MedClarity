@@ -1,22 +1,28 @@
 import {
   CalendarDays,
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   ClipboardPlus,
+  Loader2,
   Mail,
   MessageSquare,
   NotebookText,
   Pill,
   Search,
+  Sparkles,
+  X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { ProfileBundle } from '../../shared/types.ts';
+import type { AgentFollowUp, ProfileBundle } from '../../shared/types.ts';
+import { api } from '../lib/api.ts';
 import {
   formatTime12h,
   getLocalTimeHHMM,
   getLocalTodayDate,
 } from '../lib/dateTime.ts';
+import { ConditionEducationCards } from './ConditionEducationCards.tsx';
 
 export type DashboardTargetTab =
   | 'checker'
@@ -31,6 +37,7 @@ export type DashboardTargetTab =
 interface DashboardViewProps {
   bundle: ProfileBundle;
   onNavigate: (target: DashboardTargetTab) => void;
+  onBundleUpdated: (bundle: ProfileBundle) => void;
 }
 
 function formatFullWeekdayDate(localDate: string): string {
@@ -55,12 +62,28 @@ function formatLongMonthDay(localDate: string): string {
   });
 }
 
-export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
-  const { profile, medications, schedule, doseLogs, notes } = bundle;
+export function DashboardView({
+  bundle,
+  onNavigate,
+  onBundleUpdated,
+}: DashboardViewProps) {
+  const { profile, medications, schedule, doseLogs, notes, followUps } = bundle;
   const [conditionsOpen, setConditionsOpen] = useState(false);
+  const [busyFollowUpId, setBusyFollowUpId] = useState<string | null>(null);
+  const [editingFollowUpId, setEditingFollowUpId] = useState<string | null>(null);
+  const [editedTime, setEditedTime] = useState('08:00');
+  const [followUpError, setFollowUpError] = useState<string | null>(null);
 
   const todayStr = getLocalTodayDate();
   const currentHHMM = getLocalTimeHHMM();
+
+  const pendingHomeFollowUps = useMemo(
+    () =>
+      (followUps ?? []).filter(
+        (f) => f.status === 'pending' && (f.surface === 'home' || f.surface === 'pharmacy_draft')
+      ),
+    [followUps]
+  );
 
   const overview = useMemo(() => {
     const timedSlots = schedule
@@ -114,6 +137,29 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
       latestNote,
     };
   }, [schedule, doseLogs, todayStr, currentHHMM, notes]);
+
+  const handleResolveFollowUp = async (
+    fup: AgentFollowUp,
+    action: 'confirm' | 'dismiss',
+    customTime?: string
+  ) => {
+    setBusyFollowUpId(fup.id);
+    setFollowUpError(null);
+    try {
+      const resp = await api.resolveFollowUp(profile.id, fup.id, {
+        action,
+        editedTime: customTime,
+      });
+      onBundleUpdated(resp.bundle);
+      setEditingFollowUpId(null);
+    } catch (err: unknown) {
+      setFollowUpError(
+        err instanceof Error ? err.message : 'Could not update that follow-up.'
+      );
+    } finally {
+      setBusyFollowUpId(null);
+    }
+  };
 
   const otherTools: Array<{
     id: DashboardTargetTab;
@@ -170,7 +216,7 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
             />
             <h2 className="mt-4 text-xl font-bold text-slate-900">Interaction Check</h2>
             <p className="mt-2 text-sm text-slate-600">
-              Check a food, drink, or medicine.
+              Check a meal, search an item, or get medicine-screened meal ideas.
             </p>
           </div>
 
@@ -227,7 +273,159 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
         </section>
       </div>
 
-      {/* Collapsible Your health conditions card */}
+      {/* Compact relevant agent follow-ups (only rendered when pending follow-ups exist) */}
+      {pendingHomeFollowUps.length > 0 && (
+        <section
+          aria-labelledby="follow-ups-heading"
+          className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
+        >
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+            <h2 id="follow-ups-heading" className="text-base font-semibold text-slate-900">
+              Follow-ups for you
+            </h2>
+          </div>
+
+          {followUpError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 bg-[#FEF2F2] px-3.5 py-2.5 text-xs text-slate-900"
+            >
+              {followUpError}
+            </div>
+          )}
+
+          <ul className="divide-y divide-slate-100">
+            {pendingHomeFollowUps.slice(0, 3).map((fup) => {
+              const busy = busyFollowUpId === fup.id;
+              const isEditing = editingFollowUpId === fup.id;
+              const suggestedTime =
+                typeof fup.payload?.suggestedTime === 'string'
+                  ? fup.payload.suggestedTime
+                  : '';
+
+              return (
+                <li key={fup.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-900">{fup.title}</p>
+                    <p className="mt-0.5 text-sm text-slate-600 leading-relaxed prose-measure">
+                      {fup.body}
+                    </p>
+                  </div>
+
+                  {fup.followUpType === 'pharmacist_draft' ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('pharmacy:questions')}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0D5F59]"
+                      >
+                        <span>Review draft in My Pharmacy</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleResolveFollowUp(fup, 'dismiss')}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Dismiss</span>
+                      </button>
+                    </div>
+                  ) : fup.followUpType === 'habit_confirm' ? (
+                    isEditing ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="time"
+                          value={editedTime}
+                          onChange={(e) => setEditedTime(e.target.value)}
+                          aria-label="Usual time"
+                          className="min-h-[36px] rounded-md border border-slate-300 px-2.5 py-1 text-xs font-mono-tabular"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleResolveFollowUp(fup, 'confirm', editedTime)}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0D5F59]"
+                        >
+                          {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                          <span>Save time</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingFollowUpId(null)}
+                          className="text-xs text-slate-600 hover:text-slate-900 px-2 py-1"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleResolveFollowUp(fup, 'confirm')}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0D5F59] disabled:opacity-60"
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>Yes, remember this</span>
+                        </button>
+                        {suggestedTime && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditedTime(suggestedTime);
+                              setEditingFollowUpId(fup.id);
+                            }}
+                            className="inline-flex min-h-[36px] items-center rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            Edit time
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleResolveFollowUp(fup, 'dismiss')}
+                          className="inline-flex min-h-[36px] items-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                        >
+                          Not usual / Dismiss
+                        </button>
+                      </div>
+                    )
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {fup.followUpType === 'reminder_suggestion' && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('schedule')}
+                          className="inline-flex min-h-[36px] items-center rounded-lg border border-[#0F766E] bg-white px-3.5 py-1.5 text-xs font-medium text-[#0F766E] hover:bg-[#0F766E]/5"
+                        >
+                          Review Daily Schedule
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleResolveFollowUp(fup, 'dismiss')}
+                        className="inline-flex min-h-[36px] items-center rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Got it
+                      </button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {/* Collapsible Your health conditions card (upgraded with sourced ConditionEducationCards) */}
       {profile.diagnoses.length > 0 && (
         <section
           aria-labelledby="health-conditions-heading"
@@ -282,25 +480,26 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
           {conditionsOpen && (
             <div
               id="health-conditions-panel"
-              className="border-t border-slate-100 px-5 pb-5 pt-4"
+              className="border-t border-slate-100 px-5 pb-5 pt-4 space-y-4"
             >
-              <ul className="grid gap-x-8 gap-y-2 sm:grid-cols-2">
-                {profile.diagnoses.map((diagnosis) => (
-                  <li
-                    key={diagnosis}
-                    className="flex items-center gap-2.5 text-sm text-slate-800"
-                  >
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#0F766E]"
-                      aria-hidden="true"
-                    />
-                    <span>{diagnosis}</span>
-                  </li>
-                ))}
-              </ul>
-              <p className="mt-4 border-t border-slate-100 pt-3 text-xs italic text-slate-500">
-                From your medical and pharmacy records.
-              </p>
+              <ConditionEducationCards
+                profile={profile}
+                medications={medications}
+                notes={notes}
+                compact
+              />
+              <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                <p className="text-xs italic text-slate-500">
+                  General education is separate from your personal instructions.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('health:conditions')}
+                  className="text-xs font-medium text-[#0F766E] hover:underline whitespace-nowrap"
+                >
+                  Open Conditions &amp; Allergies
+                </button>
+              </div>
             </div>
           )}
         </section>
@@ -308,10 +507,7 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
 
       {/* Compact shortcuts for the remaining sections */}
       <section aria-labelledby="other-tools-heading" className="space-y-4">
-        <h2
-          id="other-tools-heading"
-          className="text-lg font-bold text-slate-900"
-        >
+        <h2 id="other-tools-heading" className="text-lg font-bold text-slate-900">
           Your other tools
         </h2>
 
@@ -330,9 +526,7 @@ export function DashboardView({ bundle, onNavigate }: DashboardViewProps) {
                   aria-hidden="true"
                 />
                 <div className="min-w-0">
-                  <div className="text-base font-semibold text-slate-900">
-                    {title}
-                  </div>
+                  <div className="text-base font-semibold text-slate-900">{title}</div>
                   <div className="mt-0.5 truncate text-sm text-slate-600 tabular-nums">
                     {subtitle}
                   </div>
